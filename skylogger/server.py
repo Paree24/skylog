@@ -8,19 +8,20 @@ import json
 import re
 import threading
 import time
-import uuid
 from datetime import datetime, timezone
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
-from pathlib import Path
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, quote
 
 from .astro import compute_sky, BORTLE_LABEL, BORTLE_NELM
-from .stats import session_stats
+from .stats import session_stats, multi_session_stats
 from .checklist import checklist
+from .db import Store
+from .skymaps import build_atlas, filename as atlas_filename
 
-from .paths import STATIC, OBS_DIR, LOG_FILE, PLACES_FILE, SETTINGS_FILE
+from .paths import STATIC, OBS_DIR, LOG_FILE, PLACES_FILE, SETTINGS_FILE, DB_FILE
 _lock = threading.Lock()
 APP_ID = "skylog"
+STORE = None   # opened in serve()
 
 
 class Presence:
@@ -89,20 +90,12 @@ def clean_place(p):
     return out
 
 
-def load_log():
-    if not LOG_FILE.exists():
-        return []
-    try:
-        return json.loads(LOG_FILE.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return []
+OPTICS_LABEL = {"naked-eye": "naked eye", "binoculars": "binoculars", "telescope": "telescope"}
 
 
-def save_log(sessions):
-    OBS_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = LOG_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(sessions, indent=2, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(LOG_FILE)
+def optics_text(it):
+    o = it.get("optics") or "naked-eye"
+    return OPTICS_LABEL.get(o, o) + (f" {it['aperture_mm']:g} mm" if it.get("aperture_mm") and o != "naked-eye" else "")
 
 
 def slug(text):
@@ -120,11 +113,12 @@ def export_session(sess, fmt):
         buf = io.StringIO()
         w = csv.writer(buf)
         w.writerow(["date", "place", "lat", "lon", "bortle", "kind", "id", "name",
-                    "time", "alt", "az", "notes"])
+                    "time", "alt", "az", "mag", "optics", "aperture_mm", "notes"])
         for it in sess.get("items", []):
             w.writerow([sess.get("date"), sess.get("place"), sess.get("lat"), sess.get("lon"),
                         sess.get("bortle"), it.get("kind"), it.get("ref"), it.get("name"),
-                        it.get("time"), it.get("alt"), it.get("az"), it.get("notes", "")])
+                        it.get("time"), it.get("alt"), it.get("az"), it.get("mag"),
+                        it.get("optics") or "naked-eye", it.get("aperture_mm") or "", it.get("notes", "")])
         return buf.getvalue(), "text/csv"
     # markdown
     lines = [f"# Sky observation — {sess.get('date')}", "",
@@ -134,10 +128,10 @@ def export_session(sess, fmt):
              f"**Transparency:** {sess.get('transparency') or '—'} / 5", ""]
     if sess.get("notes"):
         lines += ["## Notes", "", sess["notes"], ""]
-    lines += ["## Observed", "", "| Time | Type | Object | Alt | Az | Notes |",
-              "|---|---|---|---|---|---|"]
+    lines += ["## Observed", "", "| Time | Type | Object | Seen with | Alt | Az | Notes |",
+              "|---|---|---|---|---|---|---|"]
     for it in sess.get("items", []):
-        lines.append(f"| {it.get('time', '')} | {it.get('kind')} | {it.get('name')} | "
+        lines.append(f"| {it.get('time', '')} | {it.get('kind')} | {it.get('name')} | {optics_text(it)} | "
                      f"{it.get('alt', '')}° | {it.get('az', '')}° | "
                      f"{(it.get('notes') or '').replace('|', '/')} |")
     return "\n".join(lines) + "\n", "text/markdown"
@@ -183,9 +177,11 @@ class Handler(SimpleHTTPRequestHandler):
             if url.path == "/api/ping":
                 if q.get("tab") and q["tab"] != "probe":   # probes from a 2nd launch don't count
                     presence.ping(q["tab"])
-                return self._json({"app": APP_ID, "data_dir": str(OBS_DIR), "log_file": str(LOG_FILE)})
+                return self._json({"app": APP_ID, "data_dir": str(OBS_DIR), "log_file": str(DB_FILE)})
             if url.path == "/api/checklist":
                 return self._json(checklist())
+            if url.path == "/api/seen":   # what the checklist ticks: everything ever logged, from the database
+                return self._json(STORE.seen_summary())
             if url.path == "/api/places":
                 return self._json(read_json(PLACES_FILE, []))
             if url.path == "/api/settings":
@@ -193,11 +189,46 @@ class Handler(SimpleHTTPRequestHandler):
             if url.path == "/api/bortle":
                 return self._json({b: {"label": BORTLE_LABEL[b], "nelm": BORTLE_NELM[b]}
                                    for b in BORTLE_LABEL})
-            if url.path == "/api/observations":
-                return self._json(load_log())
-            m = re.fullmatch(r"/api/observations/([\w-]+)/export", url.path)
+            if url.path in ("/api/observations", "/api/sessions"):
+                return self._json(STORE.list_sessions())
+            if url.path == "/api/db/observations":
+                return self._json(STORE.query_observations(q))
+            if url.path == "/api/db/export.csv":
+                res = STORE.query_observations(dict(q, all=1, limit=1_000_000, offset=0))
+                buf = io.StringIO()
+                w = csv.writer(buf)
+                cols = ["date", "time", "place", "bortle", "kind", "ref", "name", "con", "mag", "alt", "az",
+                        "optics", "aperture_mm", "notes", "utc", "removed", "id", "session_id"]
+                w.writerow(cols)
+                for r in res["rows"]:
+                    w.writerow([r.get("date"), r.get("time"), r.get("place"), r.get("bortle"), r.get("kind"), r.get("ref"),
+                                r.get("name"), r.get("con") or (r.get("ref") if r.get("kind") == "constellation" else ""),
+                                r.get("mag"), r.get("alt"), r.get("az"), r.get("optics"), r.get("aperture_mm") or "",
+                                r.get("notes") or "", r.get("utc"), "yes" if r.get("deleted_at") else "",
+                                r.get("id"), r.get("session_id")])
+                body = buf.getvalue().encode("utf-8")
+                fname = f"skylog_observations_{datetime.now().strftime('%Y-%m-%d')}.csv"
+                (OBS_DIR / "exports").mkdir(parents=True, exist_ok=True)
+                (OBS_DIR / "exports" / fname).write_bytes(body)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if url.path == "/api/sessions/deleted":
+                return self._json(STORE.list_sessions(deleted=True))
+            m = re.fullmatch(r"/api/sessions/([\w-]+)", url.path)
             if m:
-                sess = next((s for s in load_log() if s["id"] == m.group(1)), None)
+                s = STORE.get_session(m.group(1))
+                return self._json(s) if s else self._json({"error": "not found"}, 404)
+            m = re.fullmatch(r"/api/sessions/([\w-]+)/removed", url.path)
+            if m:
+                return self._json(STORE.removed_items(m.group(1)))
+            m = re.fullmatch(r"/api/(?:observations|sessions)/([\w-]+)/export", url.path)
+            if m:
+                sess = STORE.get_session(m.group(1))
                 if not sess:
                     return self._json({"error": "not found"}, 404)
                 fmt = q.get("fmt", "json")
@@ -246,6 +277,25 @@ class Handler(SimpleHTTPRequestHandler):
             exp_dir.mkdir(parents=True, exist_ok=True)
             (exp_dir / name).write_bytes(data)
             return self._json({"ok": True, "path": str(exp_dir / name)})
+        if url.path == "/api/skymaps":   # printable monthly sky maps for a year (PDF)
+            try:
+                opts = self._body()
+                seen = frozenset(STORE.seen_summary()) if STORE else frozenset()
+                pdf, o = build_atlas(opts, seen)
+            except (KeyError, ValueError, TypeError, json.JSONDecodeError) as e:
+                return self._json({"error": f"bad options: {e}"}, 400)
+            fname = atlas_filename(o)
+            exp_dir = OBS_DIR / "exports"
+            exp_dir.mkdir(parents=True, exist_ok=True)
+            (exp_dir / fname).write_bytes(pdf)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Content-Length", str(len(pdf)))
+            self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+            self.send_header("X-Saved-To", quote(str(exp_dir / fname)))
+            self.end_headers()
+            self.wfile.write(pdf)
+            return
         if url.path == "/api/places":
             try:
                 place = clean_place(self._body())
@@ -259,7 +309,10 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(places)
         if url.path == "/api/stats":
             try:
-                return self._json(session_stats(self._body()))
+                b = self._body()
+                if "filters" in b:   # stats for whatever the log is filtered to (any number of nights)
+                    return self._json(multi_session_stats(STORE.sessions_for_filters(b["filters"] or {})))
+                return self._json(session_stats(b))
             except (KeyError, ValueError, TypeError, json.JSONDecodeError) as e:
                 return self._json({"error": f"bad session: {e}"}, 400)
         if url.path == "/api/settings":
@@ -272,22 +325,37 @@ class Handler(SimpleHTTPRequestHandler):
                 settings.update(body if isinstance(body, dict) else {})
                 write_json(SETTINGS_FILE, settings)
             return self._json(settings)
-        if url.path != "/api/observations":
-            return self._json({"error": "not found"}, 404)
         try:
-            sess = self._body()
-        except json.JSONDecodeError:
-            return self._json({"error": "invalid json"}, 400)
-        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        with _lock:
-            log = load_log()
-            sess.setdefault("id", uuid.uuid4().hex[:12])
-            sess.setdefault("created", now)
-            sess["updated"] = now
-            log = [s for s in log if s["id"] != sess["id"]] + [sess]
-            log.sort(key=lambda s: (s.get("date", ""), s.get("created", "")), reverse=True)
-            save_log(log)
-        return self._json(sess)
+            return self._post_data(url)
+        except (KeyError, ValueError, TypeError, json.JSONDecodeError) as e:
+            return self._json({"error": f"bad request: {e}"}, 400)
+
+    def _post_data(self, url):
+        """Session / observation writes. Everything is an upsert or a soft delete — never a replace."""
+        # session metadata: create if new, else update only the fields sent
+        m = re.fullmatch(r"/api/sessions/([\w-]+)", url.path)
+        if m:
+            return self._json(STORE.upsert_session(m.group(1), self._body()))
+        m = re.fullmatch(r"/api/sessions/([\w-]+)/(delete|restore)", url.path)
+        if m:
+            STORE.set_session_deleted(m.group(1), m.group(2) == "delete")
+            return self._json(STORE.get_session(m.group(1)) or {"ok": True})
+        # one observation: {session_id, session?: {...meta for a new night}, fields: {...}}
+        m = re.fullmatch(r"/api/items/([\w-]+)", url.path)
+        if m:
+            b = self._body()
+            return self._json(STORE.upsert_item(m.group(1), str(b["session_id"]), b.get("fields", {}),
+                                                b.get("session")))
+        m = re.fullmatch(r"/api/items/([\w-]+)/(delete|restore)", url.path)
+        if m:
+            return self._json(STORE.set_item_deleted(m.group(1), m.group(2) == "delete") or {"ok": True})
+        if url.path == "/api/db/bulk":
+            b = self._body()
+            return self._json(STORE.bulk(b.get("ids", []), b.get("action"), b.get("fields")))
+        # legacy whole-session save (older open pages): merged, never replaces
+        if url.path == "/api/observations":
+            return self._json(STORE.merge_legacy_session(self._body()))
+        return self._json({"error": "not found"}, 404)
 
     def do_DELETE(self):
         url = urlparse(self.path)
@@ -297,15 +365,25 @@ class Handler(SimpleHTTPRequestHandler):
                 places = [p for p in read_json(PLACES_FILE, []) if p["name"].lower() != name]
                 write_json(PLACES_FILE, places)
             return self._json(places)
-        m = re.fullmatch(r"/api/observations/([\w-]+)", url.path)
-        if not m:
-            return self._json({"error": "not found"}, 404)
-        with _lock:
-            log = load_log()
-            save_log([s for s in log if s["id"] != m.group(1)])
-        return self._json({"ok": True})
+        m = re.fullmatch(r"/api/(?:observations|sessions)/([\w-]+)", url.path)
+        if m:   # soft delete: the night can be restored from History
+            STORE.set_session_deleted(m.group(1), True)
+            return self._json({"ok": True})
+        m = re.fullmatch(r"/api/items/([\w-]+)", url.path)
+        if m:
+            return self._json(STORE.set_item_deleted(m.group(1), True) or {"ok": True})
+        return self._json({"error": "not found"}, 404)
+
+
+def open_store():
+    global STORE
+    if STORE is None:
+        STORE = Store(DB_FILE)
+        STORE.migrate_json(LOG_FILE)
+    return STORE
 
 
 def serve(host="127.0.0.1", port=8765):
+    open_store()
     httpd = ThreadingHTTPServer((host, port), Handler)
     return httpd

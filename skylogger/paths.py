@@ -13,6 +13,7 @@ FROZEN = getattr(sys, "frozen", False)
 RES_ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
 STATIC = RES_ROOT / "static"
 CATALOG = RES_ROOT / "data" / "catalog.json"
+FONTS = RES_ROOT / "data" / "fonts"
 
 
 def _documents_dir() -> Path:
@@ -40,3 +41,4 @@ OBS_DIR = observations_dir()
 LOG_FILE = OBS_DIR / "observations.json"
 PLACES_FILE = OBS_DIR / "places.json"
 SETTINGS_FILE = OBS_DIR / "settings.json"
+DB_FILE = OBS_DIR / "skylog.db"   # all sessions & observations (LOG_FILE is only read once, for migration)

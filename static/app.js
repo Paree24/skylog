@@ -31,6 +31,7 @@ const state = {
   layers: Object.fromEntries(LAYERS.map(l => [l.key, { on: l.on, op: l.op, ...(savedLayers[l.key] || {}) }])),
   highlightLogged: store.get("hlLogged", false),
   showLogged: store.get("showLogged", true),
+  optics: { mode: "naked-eye", binoculars: 50, telescope: 200, ...store.get("optics", {}) },
   filter: "good", search: "",
   view: { zoom: 1, px: 0, py: 0 },
   sky: null,
@@ -42,9 +43,14 @@ const state = {
 Object.assign(state, store.get("inputs", {}));
 
 /* --------------------------------------------------------------- helpers */
-function toast(msg) {
-  const t = $("#toast"); t.textContent = msg; t.classList.add("on");
-  clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove("on"), 2400);
+function toast(msg, action) {
+  // action: { label, fn } adds a button (e.g. Undo) and keeps the toast up a little longer
+  const t = $("#toast");
+  t.innerHTML = esc(msg) + (action ? ` <button class="toast-btn">${esc(action.label)}</button>` : "");
+  t.style.pointerEvents = action ? "auto" : "none";
+  if (action) t.querySelector(".toast-btn").onclick = () => { t.classList.remove("on"); action.fn(); };
+  t.classList.add("on");
+  clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove("on"), action ? 6000 : 2400);
 }
 function localClock(minutes) { const m = (720 + minutes) % 1440; return `${pad(Math.floor(m / 60))}:${pad(m % 60)}`; }
 function utcFromInputs() {
@@ -119,31 +125,136 @@ async function loadHistory() {
   try { state.history = await (await fetch("/api/observations")).json(); } catch { state.history = []; }
 }
 
+/* ------------------------------------------------------ persistence (SQLite) */
+// Every change is a small upsert keyed by a client-generated id — the page never
+// sends a whole night, so two tabs (or a retry) can't overwrite each other.
+const uid = () => (crypto.randomUUID ? crypto.randomUUID() : `${Date.now().toString(16)}-${Math.random().toString(16).slice(2)}`).replace(/-/g, "");
+const sync = { sess: new Map(), items: new Map(), inflight: 0, failed: false, timer: null };
+function sessionMeta(s) {
+  return { date: s.date, place: s.place, lat: s.lat, lon: s.lon, tz: s.tz, bortle: s.bortle, limit_mag: s.limit_mag };
+}
+async function api(path, body) {
+  sync.inflight++; renderSaveState();
+  try {
+    const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body ?? {}) });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+    sync.failed = false;
+    return j;
+  } catch (e) { sync.failed = true; throw e; }
+  finally { sync.inflight--; renderSaveState(); }
+}
+function patchSession(fields, s = state.session) {
+  const p = sync.sess.get(s.id) || { fields: {} };
+  p.meta = sessionMeta(s); Object.assign(p.fields, fields);
+  sync.sess.set(s.id, p); scheduleFlush();
+}
+function patchItem(it, fields, s = state.session, delay) {
+  const p = sync.items.get(it.id) || { sid: s.id, fields: {} };
+  p.meta = sessionMeta(s); Object.assign(p.fields, fields);
+  sync.items.set(it.id, p); scheduleFlush(delay);
+}
+function scheduleFlush(ms = 700) { clearTimeout(sync.timer); sync.timer = setTimeout(flush, ms); renderSaveState(); }
+let flushing = null;
+async function flush() {
+  clearTimeout(sync.timer);
+  if (flushing) { await flushing; if (!sync.sess.size && !sync.items.size) return; }
+  const sess = [...sync.sess], items = [...sync.items];
+  sync.sess.clear(); sync.items.clear();
+  flushing = (async () => {
+    const done = new Set();
+    try {
+      // the server may answer with a different (existing) session id if another tab started this night first
+      const adopt = (from, to) => {
+        if (to && to !== from && state.session?.id === from) { state.session.id = to; }
+        done.add(to || from);
+      };
+      for (const [sid, p] of sess) { const j = await api(`/api/sessions/${sid}`, { ...p.meta, ...p.fields }); adopt(sid, j.id); }
+      for (const [iid, p] of items) { const j = await api(`/api/items/${iid}`, { session_id: p.sid, session: p.meta, fields: p.fields }); adopt(p.sid, j.session_id); }
+    } catch (e) {
+      // put everything back (newer edits win) and retry shortly — nothing is dropped
+      for (const [k, v] of sess) { const n = sync.sess.get(k); sync.sess.set(k, n ? { ...v, ...n, fields: { ...v.fields, ...n.fields } } : v); }
+      for (const [k, v] of items) { const n = sync.items.get(k); sync.items.set(k, n ? { ...v, ...n, fields: { ...v.fields, ...n.fields } } : v); }
+      toast("Couldn't save (" + e.message + ") — retrying…");
+      sync.timer = setTimeout(flush, 4000);
+    }
+    if (state.session && done.has(state.session.id) && !state.session.persisted) { state.session.persisted = true; renderHistory(); }
+    if (done.size) dbCountRefresh();
+  })();
+  await flushing; flushing = null; renderSaveState();
+}
+function flushWithBeacon() {
+  // page is closing: hand anything still pending to the browser to deliver
+  for (const [sid, p] of sync.sess) navigator.sendBeacon?.(`/api/sessions/${sid}`, new Blob([JSON.stringify({ ...p.meta, ...p.fields })], { type: "application/json" }));
+  for (const [iid, p] of sync.items) navigator.sendBeacon?.(`/api/items/${iid}`, new Blob([JSON.stringify({ session_id: p.sid, session: p.meta, fields: p.fields })], { type: "application/json" }));
+  sync.sess.clear(); sync.items.clear();
+}
+async function refreshFromServer() {
+  // pick up what other tabs (or windows) saved
+  await flush();
+  await loadHistory();
+  const cur = state.session;
+  if (cur?.persisted) {
+    const fresh = state.history.find(h => h.id === cur.id);
+    if (fresh) state.session = { ...structuredClone(fresh), persisted: true };
+  }
+  ensureSession(); renderLog(); renderHistory(); renderVisible(); draw();
+}
+
 /* ------------------------------------------------------------ sessions */
 function sameSite(s) { return Math.abs(s.lat - state.lat) < 0.5 && Math.abs(s.lon - state.lon) < 0.5; }
+function findExistingSession() {
+  // if several exist for the same night & site (older versions could create those), use the fullest
+  return state.history.filter(s => s.date === state.date && sameSite(s)).sort((a, b) => b.items.length - a.items.length)[0];
+}
 function ensureSession() {
   const cur = state.session;
-  if (cur && cur.date === state.date && sameSite(cur)) { syncSessionMeta(); return; }
-  if (cur && state.dirty && cur.items.length) saveSession(true);
-  const existing = state.history.find(s => s.date === state.date && sameSite(s));
-  state.session = existing ? structuredClone(existing) : {
+  if (cur && cur.date === state.date && sameSite(cur)) {
+    if (!cur.persisted) {   // another tab may have started this night meanwhile — join it
+      const ex = findExistingSession();
+      if (ex) { state.session = { ...structuredClone(ex), persisted: true }; renderLog(); }
+    }
+    syncSessionMeta(); return;
+  }
+  const existing = findExistingSession();
+  state.session = existing ? { ...structuredClone(existing), persisted: true } : {
+    id: uid(), persisted: false,
     date: state.date, place: state.place, lat: state.lat, lon: state.lon, tz: state.tz,
-    bortle: state.bortle, limit_mag: null, seeing: 0, transparency: 0, notes: "", items: [],
+    bortle: state.bortle, limit_mag: null, seeing: 0, transparency: 0, notes: "", start: "", end: "", items: [],
   };
-  state.dirty = false;
   syncSessionMeta(); renderLog();
 }
 function syncSessionMeta() {
   const s = state.session; if (!s) return;
-  const changed = s.bortle !== state.bortle || s.place !== state.place;
-  Object.assign(s, { place: state.place, lat: state.lat, lon: state.lon, tz: state.tz, bortle: state.bortle });
-  if (state.sky) s.limit_mag = state.sky.limit_mag;
-  if (changed && s.items.length) markDirty();
+  // (limit_mag is recorded when something is logged — the sky shown here may still be the previous one)
+  const next = { place: state.place, lat: state.lat, lon: state.lon, tz: state.tz, bortle: state.bortle };
+  const changed = Object.keys(next).some(k => s[k] !== next[k]);
+  Object.assign(s, next);
+  if (changed && s.persisted) patchSession(next);
 }
-function isLogged(kind, ref) { return !!state.session?.items.some(i => i.kind === kind && i.ref === ref); }
+/* optics the next observation is made with */
+const OPTICS = { "naked-eye": "Naked eye", binoculars: "Binoculars", telescope: "Telescope" };
+function opticsLabel(o, ap) { return o === "naked-eye" || !o ? "naked eye" : `${OPTICS[o].toLowerCase()}${ap ? ` ${+ap} mm` : ""}`; }
+function currentOptics() {
+  const m = state.optics.mode;
+  return { optics: m, aperture_mm: m === "naked-eye" ? null : +state.optics[m] || null };
+}
+function loggedItem(kind, ref, optics = state.optics.mode) {
+  return state.session?.items.find(i => i.kind === kind && i.ref === ref && (i.optics || "naked-eye") === optics);
+}
+function isLogged(kind, ref) { return !!loggedItem(kind, ref); }
 function loggedSets() {
+  // the map marks everything in the log as currently filtered (all nights by default) plus tonight's fresh entries
   const cons = new Set(), stars = new Set(), planets = new Set(), dsos = new Set();
-  for (const i of state.session?.items || []) ({ constellation: cons, star: stars, planet: planets, dso: dsos }[i.kind])?.add(i.ref);
+  const sets = { constellation: cons, star: stars, planet: planets, dso: dsos };
+  for (const k of logList.data?.refs || []) {
+    const i = k.indexOf(":"), kind = k.slice(0, i), ref = k.slice(i + 1);
+    sets[kind]?.add(kind === "star" ? +ref : ref);
+  }
+  const f = db.f, tonightShown = !f.session || f.session === state.session?.id;
+  if (tonightShown && f.status !== "removed")
+    for (const i of state.session?.items || [])
+      if ((!f.kind || i.kind === f.kind) && (!f.optics || (i.optics || "naked-eye") === f.optics)) sets[i.kind]?.add(i.ref);
   return { cons, stars, planets, dsos };
 }
 function mapLoggedSets() {
@@ -156,42 +267,54 @@ function lookup(kind, ref) {
   return kind === "constellation" ? sky.conById.get(ref) : kind === "planet" ? sky.bodyById.get(ref)
     : kind === "dso" ? sky.dsoById.get(ref) : sky.starByHip.get(ref);
 }
+function afterLogChange() {
+  renderLog(); renderVisible(); draw(); renderChecklist();
+  if (popover.cur) openPopover(popover.cur);
+}
 function toggleLog(kind, ref) {
-  const s = state.session;
-  const idx = s.items.findIndex(i => i.kind === kind && i.ref === ref);
-  if (idx >= 0) { const [it] = s.items.splice(idx, 1); toast(`Removed ${it.name} from log`); }
-  else {
-    const obj = lookup(kind, ref);
-    if (!obj) return;
-    s.items.push({
-      kind, ref, name: kind === "star" ? starLabel(obj) : obj.name,
-      time: localClock(state.minutes), utc: utcFromInputs().toISOString(),
-      alt: +obj.alt.toFixed(1), az: +obj.az.toFixed(1),
-      ...(kind !== "constellation" ? { mag: +obj.mag.toFixed(1), con: obj.con || "" } : {}),
-      ...(kind === "dso" ? { desig: obj.desig, type: obj.kind, seen_with: obj.how } : {}),
-      notes: "",
-    });
-    toast(`Logged ${s.items.at(-1).name} ✦`);
+  // "+" adds an observation with the current optics; if it's already logged with them, "✓" removes it (undoable)
+  const existing = loggedItem(kind, ref);
+  if (existing) return removeItem(existing);
+  addItem(kind, ref);
+}
+function addItem(kind, ref) {
+  const s = state.session, obj = lookup(kind, ref);
+  if (!obj) return;
+  const it = {
+    id: uid(), kind, ref, name: kind === "star" ? starLabel(obj) : obj.name,
+    time: localClock(state.minutes), utc: utcFromInputs().toISOString(),
+    alt: +obj.alt.toFixed(1), az: +obj.az.toFixed(1),
+    ...(kind !== "constellation" ? { mag: +obj.mag.toFixed(1), con: obj.con || "" } : {}),
+    ...(kind === "dso" ? { desig: obj.desig, type: obj.kind, seen_with: obj.how } : {}),
+    ...currentOptics(), notes: "",
+  };
+  s.items.push(it);
+  if (state.sky && s.limit_mag !== state.sky.limit_mag) {   // the sky's limit at the time you logged
+    s.limit_mag = state.sky.limit_mag;
+    if (s.persisted) patchSession({ limit_mag: s.limit_mag });
   }
-  markDirty(); renderLog(); renderVisible(); draw(); if (popover.cur) openPopover(popover.cur);
+  const { id, ...fields } = it;
+  patchItem(it, fields, s, 0);   // save right away
+  toast(`Logged ${it.name}${it.optics !== "naked-eye" ? " · " + opticsLabel(it.optics, it.aperture_mm) : ""} ✦`);
+  afterLogChange();
 }
-let autoSaveT = null;
-function markDirty() {
-  state.dirty = true; renderSaveState();
-  clearTimeout(autoSaveT); autoSaveT = setTimeout(() => saveSession(true), 1500);
-}
-async function saveSession(quiet = false) {
-  const s = state.session; if (!s) return;
-  if (!s.items.length && !s.notes && !s.id) { if (!quiet) toast("Nothing to save yet — log something first"); return; }
-  if (state.sky) s.limit_mag = state.sky.limit_mag;
+async function removeItem(it) {
+  const s = state.session;
+  const idx = s.items.findIndex(i => i.id === it.id); if (idx < 0) return;
+  s.items.splice(idx, 1); afterLogChange();
   try {
-    const r = await fetch("/api/observations", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(s) });
-    const saved = await r.json();
-    if (state.session === s) { s.id = saved.id; s.created = saved.created; s.updated = saved.updated; state.dirty = false; }
-    state.history = [saved, ...state.history.filter(h => h.id !== saved.id)].sort((a, b) => (b.date || "").localeCompare(a.date || ""));
-    renderSaveState(); renderHistory();
-    if (!quiet) toast("Saved to " + (state.logFile || "observations.json"));
-  } catch (e) { toast("Save failed: " + e.message); }
+    await flush();                                  // make sure the add reached the database first
+    await api(`/api/items/${it.id}/delete`);        // soft delete — restorable
+  } catch { toast("Couldn't remove — it's still saved"); s.items.splice(idx, 0, it); afterLogChange(); return; }
+  dbCountRefresh();
+  toast(`Removed ${it.name}`, { label: "Undo", fn: () => restoreItem(it, s) });
+}
+async function restoreItem(it, s = state.session) {
+  try {
+    const back = await api(`/api/items/${it.id}/restore`);
+    if (s === state.session && !s.items.some(i => i.id === it.id)) s.items.push({ ...it, ...back });
+    toast(`Restored ${it.name}`); afterLogChange(); dbCountRefresh();
+  } catch (e) { toast("Couldn't restore: " + e.message); }
 }
 
 /* ============================================================ CANVAS */
@@ -679,20 +802,18 @@ function openPopover(hit, at) {
   if (at) popover.at = at;
   const d = describe(hit);
   const acts = [];
-  if (hit.kind === "dso") {
-    const on = isLogged("dso", d.d.id);
-    acts.push(`<button class="btn ${on ? "logged" : ""}" data-log="dso:${d.d.id}">${on ? "✓ Logged — remove" : `＋ Log ${esc(d.d.name)}`}</button>`);
-  } else if (hit.kind === "planet") {
-    const on = isLogged("planet", d.b.id);
-    acts.push(`<button class="btn ${on ? "logged" : ""}" data-log="planet:${d.b.id}">${on ? "✓ Logged — remove" : `＋ Log ${esc(d.b.name)}`}</button>`);
-  } else if (hit.kind === "star") {
-    const on = isLogged("star", d.s.hip);
-    acts.push(`<button class="btn ${on ? "logged" : ""}" data-log="star:${d.s.hip}">${on ? "✓ Logged — remove" : "＋ Log this star"}</button>`);
-    if (d.con) { const on2 = isLogged("constellation", d.con.id); acts.push(`<button class="btn ${on2 ? "logged" : ""}" data-log="constellation:${d.con.id}">${on2 ? `✓ ${esc(d.con.name)} logged` : `＋ Log ${esc(d.con.name)}`}</button>`); }
-  } else {
-    const on = isLogged("constellation", d.con.id);
-    acts.push(`<button class="btn ${on ? "logged" : ""}" data-log="constellation:${d.con.id}">${on ? "✓ Logged — remove" : "＋ Log this constellation"}</button>`);
-  }
+  const om = state.optics.mode;
+  const withTxt = om === "naked-eye" ? "" : ` <span class="optics-badge">${OPTICS[om]}</span>`;
+  const btn = (kind, ref, label) => {
+    const on = isLogged(kind, ref);
+    return `<button class="btn ${on ? "logged" : ""}" data-log="${kind}:${esc(String(ref))}">${on ? `✓ ${label} logged${withTxt} — remove` : `＋ Log ${label}${withTxt}`}</button>`;
+  };
+  if (hit.kind === "dso") acts.push(btn("dso", d.d.id, esc(d.d.name)));
+  else if (hit.kind === "planet") acts.push(btn("planet", d.b.id, esc(d.b.name)));
+  else if (hit.kind === "star") {
+    acts.push(btn("star", d.s.hip, "this star"));
+    if (d.con) acts.push(btn("constellation", d.con.id, esc(d.con.name)));
+  } else acts.push(btn("constellation", d.con.id, "this constellation"));
   popover.innerHTML = `<button class="x" aria-label="Close">✕</button><h4>${esc(d.title)}</h4><div class="meta">${d.meta.map(esc).join("<br>")}</div><div class="acts">${acts.join("")}</div>`;
   const [x, y] = popover.at, wrap = $("#skyWrap").getBoundingClientRect();
   popover.classList.add("on");
@@ -830,125 +951,283 @@ $("#filterSeg").addEventListener("click", e => {
 });
 
 /* ------------------------------------------------------------ UI: log */
+// The log *is* the database: every observation from every night, filtered. The same
+// filters drive the log list, the expanded table and the Stats tab.
 const LOG_GROUPS = [["planet", "Planets & Moon"], ["dso", "Deep-sky objects"], ["constellation", "Constellations"], ["star", "Stars"]];
-function renderLog() {
+const DBF0 = { q: "", session: "", kind: "", optics: "", con: "", place: "", date_from: "", date_to: "", status: "active", sort: "date", dir: "desc" };
+const db = { f: { ...DBF0 }, offset: 0, limit: 100, sel: new Set(), data: null, changed: false, patchT: new Map() };
+const logList = { limit: 100, data: null, t: null };
+function filterParams(extra = {}) {
+  const q = new URLSearchParams({ ...db.f, ...extra });
+  for (const [k, v] of [...q]) if (v === "") q.delete(k);
+  return q;
+}
+function filtersActive() { return Object.keys(DBF0).some(k => !["sort", "dir"].includes(k) && db.f[k] !== DBF0[k]); }
+function filterSummary(total) {
+  const parts = [];
+  const night = db.f.session && historyList().find(h => h.id === db.f.session);
+  parts.push(night ? `night of ${night.date}` : db.f.session ? "this night" : "all nights");
+  if (db.f.optics) parts.push(OPTICS[db.f.optics].toLowerCase());
+  if (db.f.kind) parts.push({ planet: "planets & Moon", dso: "deep-sky", constellation: "constellations", star: "stars" }[db.f.kind]);
+  if (db.f.place) parts.push(db.f.place);
+  if (db.f.con) parts.push(conName(db.f.con));
+  if (db.f.date_from || db.f.date_to) parts.push(`${db.f.date_from || "…"} → ${db.f.date_to || "…"}`);
+  if (db.f.q) parts.push(`“${db.f.q}”`);
+  if (db.f.status !== "active") parts.push(db.f.status === "removed" ? "removed entries" : "incl. removed");
+  return `${total ?? "…"} observation${total === 1 ? "" : "s"} · ${parts.join(" · ")}`;
+}
+function syncFilterControls() {
+  // both filter bars (log tab + expanded table) mirror the one shared filter state
+  const nights = historyList();
+  const nightOpts = `<option value="">All nights</option>` + (state.session ? `<option value="${esc(state.session.id)}">This night · ${esc(state.session.date)}</option>` : "") +
+    nights.filter(h => h.id !== state.session?.id).map(h => `<option value="${esc(h.id)}">${esc(h.date)} · ${esc(h.place || "site")} (${h.items.length})</option>`).join("");
+  const facets = (db.data || logList.data)?.facets;
+  $$("[data-f]").forEach(el => {
+    const k = el.dataset.f;
+    if (k === "session") el.innerHTML = nightOpts;
+    if (k === "place" && facets) el.innerHTML = `<option value="">All places</option>` + facets.places.map(p => `<option value="${esc(p)}">${esc(p)}</option>`).join("");
+    if (k === "con" && facets) el.innerHTML = `<option value="">All constellations</option>` + [...facets.cons].sort((a, b) => conName(a).localeCompare(conName(b))).map(c => `<option value="${esc(c)}">${esc(conName(c))}</option>`).join("");
+    if (el.value !== db.f[k]) el.value = db.f[k] ?? "";
+  });
+  if ($("#lfQ") !== document.activeElement) $("#lfQ").value = db.f.q;
+  if ($("#dbQ") !== document.activeElement) $("#dbQ").value = db.f.q;
+  $("#lfSort").value = `${db.f.sort}:${db.f.dir}`;
+}
+function setFilter(changes) {
+  Object.assign(db.f, changes);
+  db.offset = 0; logList.limit = 100; db.sel.clear();
+  syncFilterControls(); requestLogList(0); requestStats();
+  if (!$("#dbView").hidden) dbLoad();
+}
+function requestLogList(ms = 150) { clearTimeout(logList.t); logList.t = setTimeout(loadLogList, ms); }
+async function loadLogList() {
+  try {
+    const r = await fetch("/api/db/observations?" + filterParams({ offset: 0, limit: logList.limit }));
+    logList.data = await r.json();
+    if (!r.ok) throw new Error(logList.data.error);
+  } catch (e) { $("#logList").innerHTML = `<div class="empty">Couldn't load the log: ${esc(e.message)}</div>`; return; }
+  renderLogList();
+  if (state.showLogged || state.highlightLogged) draw();
+}
+function renderNightCard() {
   const s = state.session; if (!s) return;
-  $("#sessTitle").textContent = "Night of " + new Date(s.date + "T12:00:00").toLocaleDateString(undefined, { weekday: "short", year: "numeric", month: "short", day: "numeric" });
-  $("#sessSub").textContent = `${s.place || "Custom site"} · Bortle ${s.bortle}${s.limit_mag != null ? ` · limit mag ${(+s.limit_mag).toFixed(1)}` : ""}`;
+  $("#sessTitle").textContent = "This night · " + new Date(s.date + "T12:00:00").toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric" });
+  $("#sessSub").textContent = ` · ${s.place || "Custom site"} · Bortle ${s.bortle}${s.limit_mag != null ? ` · limit ${(+s.limit_mag).toFixed(1)}` : ""} · ${s.items.length} logged`;
   if (document.activeElement !== $("#sessNotes")) $("#sessNotes").value = s.notes || "";
   $$(".stars-rate").forEach(el => {
     const k = el.dataset.key, v = s[k] || 0;
     el.innerHTML = [1, 2, 3, 4, 5].map(i => `<button data-v="${i}" class="${i <= v ? "on" : ""}" title="${i}/5">★</button>`).join("");
   });
-  $("#logCount").textContent = s.items.length;
   if (document.activeElement !== $("#winStart")) $("#winStart").value = s.start || "";
   if (document.activeElement !== $("#winEnd")) $("#winEnd").value = s.end || "";
-  const nightKey = t => (t < "12:00" ? "1" : "0") + t;
-  const items = [...s.items].sort((a, b) => nightKey(a.time).localeCompare(nightKey(b.time)));
-  const one = it => `
-    <div class="log-item" data-key="${it.kind}:${it.ref}">
-      <div class="top"><span class="kind ${it.kind}">${{ star: "Star", planet: it.ref === "moon" ? "Moon" : "Planet", constellation: "Const.", dso: "Deep-sky" }[it.kind]}</span><span class="nm">${esc(it.name)}</span><span class="tm">${it.time}</span>
-      <button class="rm" title="Remove"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
-      <div class="muted small">Alt ${it.alt}° · Az ${it.az}° ${compass(it.az)}${it.mag != null ? ` · mag ${it.mag}` : ""}</div>
-      <input class="note" placeholder="Add a note (e.g. 'saw with binoculars')" value="${esc(it.notes)}">
+}
+function renderLogList() {
+  const d = logList.data; if (!d) return;
+  $("#logCount").textContent = d.total;
+  $("#lfSummary").textContent = filterSummary(d.total);
+  syncFilterControls();
+  const one = it => {
+    const o = it.optics || "naked-eye", removed = !!it.deleted_at;
+    return `
+    <div class="log-item${removed ? " is-removed" : ""}" data-id="${esc(it.id)}">
+      <div class="top"><span class="kind ${it.kind}">${{ star: "Star", planet: it.ref === "moon" ? "Moon" : "Planet", constellation: "Const.", dso: "Deep-sky" }[it.kind]}</span><span class="nm">${esc(it.name)}</span><span class="tm">${db.f.sort === "date" ? "" : esc(it.date) + " · "}${esc(it.time || "")}</span>
+      ${removed ? `<button class="btn ghost sm" data-restore="1">Restore</button>` : `<button class="rm" title="Remove (you can undo or restore it later)"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>`}</div>
+      <div class="muted small">${it.alt != null ? `Alt ${it.alt}° · Az ${it.az}° ${compass(it.az)}` : ""}${it.mag != null ? ` · mag ${it.mag}` : ""}${it.con || it.kind === "constellation" ? ` · ${esc(conName(it.kind === "constellation" ? it.ref : it.con))}` : ""}</div>
+      <div class="optics-row"><span class="muted small">Seen with</span>
+        <select class="opt">${Object.entries(OPTICS).map(([k, v]) => `<option value="${k}"${k === o ? " selected" : ""}>${v}</option>`).join("")}</select>
+        <input class="ap" type="number" min="5" max="2000" step="1" placeholder="mm" value="${it.aperture_mm ?? ""}" title="Aperture in mm"${o === "naked-eye" ? " hidden" : ""}>
+        ${o === "naked-eye" ? "" : `<span class="muted small">mm</span>`}
+      </div>
+      <input class="note" placeholder="Add a note" value="${esc(it.notes || "")}">
     </div>`;
-  $("#logList").innerHTML = items.length ? LOG_GROUPS.map(([kind, label]) => {
-    const g = items.filter(i => i.kind === kind);
-    return g.length ? `<div class="log-group"><span>${label}</span><b>${g.length}</b></div>` + g.map(one).join("") : "";
-  }).join("") : `<div class="empty"><div class="big">✦</div>No observations yet for this night.<br>Click a star or constellation on the sky, or use <b>+</b> in the Visible tab.</div>`;
-  renderSaveState(); renderHistory(); requestStats(); renderChecklist();
+  };
+  let html = "";
+  if (!d.rows.length) {
+    html = d.counts.active || d.counts.removed
+      ? `<div class="empty"><div class="big">🔍</div>Nothing matches these filters.<br><button class="btn ghost sm" data-reset="1" style="margin-top:8px">Reset filters</button></div>`
+      : `<div class="empty"><div class="big">✦</div>No observations yet.<br>Click a star, planet or nebula on the sky, or use <b>+</b> in the Visible tab.</div>`;
+  } else if (db.f.sort === "date") {
+    // grouped by night, then by type within the night
+    let lastSid = null, lastKind = null;
+    for (const r of d.rows) {
+      if (r.session_id !== lastSid) {
+        const n = d.rows.filter(x => x.session_id === r.session_id).length;
+        const cur = r.session_id === state.session?.id;
+        html += `<div class="log-night${cur ? " cur" : ""}" data-sid="${esc(r.session_id)}" title="Open this night on the sky">
+          <span><b>${esc(r.date)}</b> · ${esc(r.place || "site")}${cur ? ` <span class="optics-badge">this night</span>` : ""}</span><span class="muted small">${n} shown ›</span></div>`;
+        lastSid = r.session_id; lastKind = null;
+      }
+      if (r.kind !== lastKind) { html += `<div class="log-group"><span>${LOG_GROUPS.find(g => g[0] === r.kind)?.[1] || r.kind}</span></div>`; lastKind = r.kind; }
+      html += one(r);
+    }
+  } else html = d.rows.map(one).join("");
+  if (d.rows.length < d.total) html += `<button class="btn ghost sm load-more" data-more="1">Show ${Math.min(100, d.total - d.rows.length)} more (${d.total - d.rows.length} left)</button>`;
+  $("#logList").innerHTML = html;
+}
+// keep this sorted the server's way: within a night, by type then time
+function renderLog() {
+  renderNightCard(); requestLogList(); renderSaveState(); renderHistory(); requestStats(); renderChecklist();
 }
 function renderSaveState() {
   const el = $("#saveState"), s = state.session;
-  if (!s || (!s.items.length && !s.id)) { el.className = "save-state"; el.textContent = ""; return; }
-  el.className = "save-state " + (state.dirty ? "dirty" : "saved");
-  el.textContent = state.dirty ? "● Unsaved" : "✓ Saved";
+  const pending = sync.sess.size + sync.items.size + sync.inflight;
+  if (!s || (!s.items.length && !s.persisted && !pending)) { el.className = "save-state"; el.textContent = ""; return; }
+  if (sync.failed) { el.className = "save-state dirty"; el.textContent = "⚠ Retrying…"; return; }
+  el.className = "save-state " + (pending ? "dirty" : "saved");
+  el.textContent = pending ? "● Saving…" : "✓ Saved";
+}
+const logRow = el => logList.data?.rows.find(r => r.id === el.closest(".log-item")?.dataset.id);
+function logEdit(row, fields) {
+  // save the edit, and keep tonight's in-memory copy (map marks, stats) in step
+  Object.assign(row, fields);
+  dbPatch(row, fields);
+  const local = state.session?.items.find(i => i.id === row.id);
+  if (local) { Object.assign(local, fields); draw(); }
+}
+async function logRemove(row, restore = false) {
+  await flush(); await dbFlushPatches();
+  try { await api(`/api/items/${row.id}/${restore ? "restore" : "delete"}`); } catch (e) { return toast("Couldn't update: " + e.message); }
+  if (row.session_id === state.session?.id) await refreshFromServer(); else { requestLogList(0); requestStats(); loadSeen(); }
+  if (restore) toast(`Restored ${row.name}`);
+  else toast(`Removed ${row.name}`, { label: "Undo", fn: () => logRemove(row, true) });
 }
 $("#logList").addEventListener("click", e => {
-  const rm = e.target.closest(".rm"); if (!rm) return;
-  const [k, r] = rm.closest(".log-item").dataset.key.split(":"); toggleLog(k, k === "star" ? +r : r);
+  if (e.target.closest("[data-more]")) { logList.limit += 100; return loadLogList(); }
+  if (e.target.closest("[data-reset]")) return setFilter({ ...DBF0 });
+  const night = e.target.closest(".log-night");
+  if (night) return openNight(night.dataset.sid);
+  const row = logRow(e.target); if (!row) return;
+  if (e.target.closest("[data-restore]")) return logRemove(row, true);
+  if (e.target.closest(".rm")) return logRemove(row);
 });
 $("#logList").addEventListener("input", e => {
-  if (!e.target.classList.contains("note")) return;
-  const [k, r] = e.target.closest(".log-item").dataset.key.split(":");
-  const it = state.session.items.find(i => i.kind === k && String(i.ref) === r); if (it) { it.notes = e.target.value; markDirty(); }
+  const row = logRow(e.target); if (!row) return;
+  if (e.target.classList.contains("note")) logEdit(row, { notes: e.target.value });
+  if (e.target.classList.contains("ap")) { logEdit(row, { aperture_mm: +e.target.value || null }); requestStats(); }
 });
+$("#logList").addEventListener("change", e => {
+  if (!e.target.classList.contains("opt")) return;
+  const row = logRow(e.target); if (!row) return;
+  const optics = e.target.value;
+  logEdit(row, { optics, aperture_mm: optics === "naked-eye" ? null : (row.aperture_mm || +state.optics[optics] || null) });
+  renderLogList(); requestStats(); renderVisible(); renderChecklist();
+  if (popover.cur) openPopover(popover.cur);
+});
+// filter bar
+let lfQT = null;
+$("#lfQ").addEventListener("input", e => { clearTimeout(lfQT); lfQT = setTimeout(() => setFilter({ q: e.target.value.trim() }), 250); });
+$("#logFilters").addEventListener("change", e => {
+  if (e.target.id === "lfSort") { const [sort, dir] = e.target.value.split(":"); return setFilter({ sort, dir }); }
+  const k = e.target.dataset.f; if (k) setFilter({ [k]: e.target.value });
+});
+$("#lfMore").onclick = () => { const b = $("#lfMoreBox"); b.hidden = !b.hidden; $("#lfMore").textContent = b.hidden ? "More filters" : "Fewer filters"; };
+$("#lfReset").onclick = () => setFilter({ ...DBF0 });
+$("#lfExpand").onclick = () => dbOpen();
+async function openNight(sid) {
+  await flush();
+  if (!state.history.some(h => h.id === sid)) await loadHistory();
+  const h = historyList().find(x => x.id === sid); if (!h) return;
+  Object.assign(state, { date: h.date, lat: h.lat, lon: h.lon, place: h.place, tz: h.tz ?? state.tz, bortle: h.bortle ?? state.bortle });
+  const first = h.items[0];
+  if (first?.time) { const [hh, mm] = first.time.split(":").map(Number); state.minutes = ((hh + 12) % 24) * 60 + mm; }
+  if (state.session?.id !== sid) { state.session = null; }
+  syncInputs(); onInputsChanged();
+  toast(`Showing the night of ${h.date} on the sky`);
+}
+/* checklist ticks come straight from the database */
+state.seen = {};
+let seenT = null;
+function loadSeen() {
+  clearTimeout(seenT);
+  seenT = setTimeout(async () => { try { state.seen = await (await fetch("/api/seen")).json(); } catch { /* keep */ } renderChecklist(); }, 200);
+}
 for (const id of ["winStart", "winEnd"]) $("#" + id).addEventListener("change", e => {
-  state.session[id === "winStart" ? "start" : "end"] = e.target.value || ""; markDirty(); requestStats();
+  const k = id === "winStart" ? "start" : "end";
+  state.session[k] = e.target.value || ""; patchSession({ [k]: state.session[k] }); requestStats();
 });
-$("#winClear").onclick = () => { state.session.start = state.session.end = ""; renderLog(); markDirty(); };
+$("#winClear").onclick = () => { state.session.start = state.session.end = ""; patchSession({ start: "", end: "" }); renderLog(); };
 
 /* ------------------------------------------------------------ UI: stats */
 let statsT = null, statsAbort = null;
 function requestStats() { clearTimeout(statsT); statsT = setTimeout(fetchStats, 300); }
 async function fetchStats() {
   if (!$("#tab-stats").classList.contains("active")) return;   // computed when the tab is opened
-  const s = state.session;
-  if (!s?.items.length) { $("#statsBody").innerHTML = `<div class="empty"><div class="big">📊</div>Log some observations to see stats for this night.</div>`; return; }
   statsAbort?.abort(); statsAbort = new AbortController();
+  await flush();
+  const head = `<div class="stats-for"><span>Stats for</span> <b>${esc(filterSummary(logList.data?.total))}</b>
+    <button class="btn ghost sm" id="statsFilters" title="Change in the Log tab">Change filters</button></div>`;
+  $("#statsBody").innerHTML = head + `<div class="empty">Calculating…</div>`;
   try {
-    const r = await fetch("/api/stats", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(s), signal: statsAbort.signal });
+    const { sort, dir, ...filters } = db.f;
+    const r = await fetch("/api/stats", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ filters }), signal: statsAbort.signal });
     const st = await r.json();
     if (!r.ok) throw new Error(st.error);
-    renderStats(st);
-  } catch (e) { if (e.name !== "AbortError") $("#statsBody").innerHTML = `<div class="empty">Couldn't compute stats: ${esc(e.message)}</div>`; }
+    renderStats(st, head);
+  } catch (e) { if (e.name !== "AbortError") $("#statsBody").innerHTML = head + `<div class="empty">Couldn't compute stats: ${esc(e.message)}</div>`; }
 }
 const BORTLE_COLORS = { 1: "#5b6cff", 2: "#3f7fd8", 3: "#2a5ea8", 4: "#3fa46a", 5: "#d7d34a", 6: "#f39a3c", 7: "#f06464", 8: "#f4a0a0", 9: "#ffffff" };
 const CAT_COLORS = { planet: "#ff9d6b", dso: "#7ee0c8", constellation: "#8f9cff", star: "#f5d68a" };
-function renderStats(st) {
+function hourRow(h, setBortle) {
+  const why = h.estimated
+    ? `${esc(h.evidence)}${h.evidence_mag != null ? ` needed mag ${h.evidence_mag.toFixed(1)}` : ""}${h.moon_up ? " with the Moon up" : ""}${h.beyond_model ? " — fainter than the model allows, so the darkest class" : ""}`
+    : `Nothing logged this hour narrows it down${h.uninformative.length ? ` (${h.uninformative.map(esc).join(", ")} ${h.uninformative.length > 1 ? "are" : "is"} visible under any sky)` : ""} — kept the night's setting`;
+  return `<div class="lp-row ${h.estimated ? "" : "asis"}"><div class="hr">${h.hour}<small>${h.n_items} logged</small></div>
+    <div><span class="lp-badge"><i style="background:${BORTLE_COLORS[h.bortle]}"></i>${h.estimated ? "Bortle " + h.bortle + " or darker" : "Bortle " + h.bortle + " (as set)"}</span>
+    <div class="lp-why">${why}${h.inconsistent.length ? ` · ignored: ${h.inconsistent.map(esc).join(", ")} (below the horizon then)` : ""}</div>
+    <div class="lp-items">${h.items.map(i => `<div class="lp-item"><span class="nm"><i style="background:${CAT_COLORS[i.kind]}"></i>${esc(i.name)} <small>${i.time}${i.optics && i.optics !== "naked-eye" ? ` · ${opticsLabel(i.optics, i.aperture_mm)} (+${i.gain.toFixed(1)} mag)` : ""}</small></span>
+      <span class="mg" title="catalogue magnitude → effective magnitude after haze at its altitude${i.kind === "dso" ? " and size penalty" : ""}${i.kind === "constellation" ? " (faintest of the ~half pattern stars needed)" : ""}">${i.mag != null ? `mag ${i.mag.toFixed(1)}` : ""}${i.eff_mag != null && i.mag != null && Math.abs(i.eff_mag - i.mag) >= 0.05 ? ` → ${i.eff_mag.toFixed(1)}` : ""}${i.max_bortle && i.max_bortle < 9 ? ` · ≤B${i.max_bortle}` : i.max_bortle === 9 ? " · any sky" : ""}</span></div>`).join("")}</div>
+    ${h.strip_optics && h.strip_optics !== "naked-eye" ? `<div class="lp-why" style="margin-top:6px">Thresholds below include ${esc(opticsLabel(h.strip_optics, h.strip_aperture))} (+${h.strip_gain.toFixed(1)} mag over the naked eye)</div>` : ""}
+    <div class="lp-strip" title="Faintest magnitude visible under each Bortle class at this time (twilight and Moon included${h.strip_gain ? ", plus the optics used" : ""}). Crossed-out classes would have hidden ${h.estimated ? esc(h.evidence) : "nothing logged"}.">${h.limits.map((l, k) => `<span class="${h.ok[k] ? "ok" : "no"}${k + 1 === setBortle ? " set" : ""}"><b>B${k + 1}</b>${l.toFixed(1)}</span>`).join("")}</div></div></div>`;
+}
+function renderStats(st, head = "") {
   const el = $("#statsBody");
-  if (st.empty) { el.innerHTML = `<div class="empty">No observations yet.</div>`; return; }
-  const w = st.window, cov = st.coverage, lp = st.light_pollution;
-  const hrs = w.minutes >= 60 ? `${Math.floor(w.minutes / 60)} h ${w.minutes % 60} min` : `${w.minutes} min`;
-  const total = Object.values(st.counts).reduce((a, b) => a + b, 0);
-  const vl = st.visible_logged;
+  if (st.empty) { el.innerHTML = head + `<div class="empty"><div class="big">📊</div>No observations match these filters.</div>`; return; }
+  const w = st.window, cov = st.coverage, lp = st.light_pollution, vl = st.visible_logged;
+  const fmtMin = m => m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`;
+  const many = !st.single;
   const cards = `<div class="st-cards">
-    <div class="st-card wide"><div class="k">Visible objects you logged</div>
+    <div class="st-card wide"><div class="k">Visible objects you logged${many ? " · distinct, across these nights" : ""}</div>
       <div class="v">${vl.pct.toFixed(0)}%<small> · ${vl.logged} of ${vl.available}</small></div>
       <div class="bar"><i style="width:${vl.pct}%;background:var(--good)"></i></div>
-      <div class="sub">Naked-eye planets, deep-sky objects, constellations and bright stars (mag ≤ 2) that were up during ${w.start} → ${w.end}${w.from_log ? " (from your log)" : ""}, under your Bortle ${lp.overall.set_bortle} setting${total > vl.logged ? ` · +${total - vl.logged} other logged objects not counted here` : ""}</div></div>
-    <div class="st-card"><div class="k">Observing window</div><div class="v">${hrs}</div>
-      <div class="sub">${w.start} → ${w.end}${w.from_log ? " · from your log" : ""}</div></div>
+      <div class="sub">Naked-eye planets, deep-sky objects, constellations and bright stars (mag ≤ 2) that were up during ${many ? `your observing hours on ${st.n_nights} nights` : `${w.start} → ${w.end}${w.from_log ? " (from your log)" : ""}`}${st.distinct > vl.logged ? ` · +${st.distinct - vl.logged} other logged objects not counted here` : ""}</div></div>
+    <div class="st-card"><div class="k">${many ? "Observing time" : "Observing window"}</div><div class="v">${fmtMin(w.minutes)}</div>
+      <div class="sub">${many ? `over ${st.n_nights} nights` : `${w.start} → ${w.end}${w.from_log ? " · from your log" : ""}`}</div></div>
     <div class="st-card"><div class="k">Sky coverage</div><div class="v">${cov.pct_up.toFixed(0)}%<small> of the sky rose</small></div>
-      <div class="sub">${cov.pct_up20.toFixed(0)}% above 20° · max ${cov.max_possible.toFixed(0)}% ever rises from this latitude</div></div>
-    <div class="st-card"><div class="k">Logged</div><div class="v">${total}<small> objects</small></div>
-      <div class="sub">${st.counts.planet} planets · ${st.counts.dso} deep-sky · ${st.counts.constellation} const. · ${st.counts.star} stars</div></div>
+      <div class="sub">${cov.pct_up20.toFixed(0)}% above 20° · max ${cov.max_possible.toFixed(0)}% ever rises from ${many ? "these latitudes" : "this latitude"}</div></div>
+    <div class="st-card"><div class="k">Logged</div><div class="v">${st.total}<small> observations</small></div>
+      <div class="sub">${many ? `${st.distinct} distinct objects · ` : ""}${st.counts.planet} planets · ${st.counts.dso} deep-sky · ${st.counts.constellation} const. · ${st.counts.star} stars</div></div>
     <div class="st-card"><div class="k">Sky estimate</div><div class="v">${lp.overall.bortle ? `${lp.overall.bortle}<small> Bortle or darker</small>` : `—`}</div>
-      <div class="sub">${lp.overall.bortle ? `you set ${lp.overall.set_bortle}` : "nothing logged was faint enough to tell"}</div></div>
+      <div class="sub">${lp.overall.bortle ? (many ? `darkest night proven · least proven: Bortle ${lp.overall.worst_hour_bortle}` : `you set ${lp.overall.set_bortle}`) : "nothing logged was faint enough to tell"}</div></div>
   </div>`;
   const cats = st.categories.map(c => `<div class="cat">
       <div class="row"><span class="nm">${esc(c.label)}</span><span class="num"><b>${c.logged_available}</b> / ${c.available} seen${c.pct != null ? ` · ${c.pct.toFixed(0)}%` : ""}</span></div>
       <div class="bar"><i style="width:${c.pct || 0}%;background:${CAT_COLORS[c.kind]}"></i></div>
-      ${c.missed.length ? `<div class="miss">Missed: ${c.missed.map(esc).join(", ")}${c.missed_more ? ` +${c.missed_more} more` : ""}</div>` : c.available ? `<div class="miss">Got them all ✦</div>` : `<div class="miss">None were naked-eye visible during your window.</div>`}
+      ${c.missed.length ? `<div class="miss">${many ? "Never logged" : "Missed"}: ${c.missed.map(esc).join(", ")}${c.missed_more ? ` +${c.missed_more} more` : ""}</div>` : c.available ? `<div class="miss">Got them all ✦</div>` : `<div class="miss">None were naked-eye visible during your window.</div>`}
       ${c.logged_total > c.logged_available ? `<div class="miss">+${c.logged_total - c.logged_available} logged beyond these</div>` : ""}
     </div>`).join("");
-  const rows = lp.by_hour.map(h => {
-    const why = h.estimated
-      ? `${esc(h.evidence)}${h.evidence_mag != null ? ` needed mag ${h.evidence_mag.toFixed(1)}` : ""}${h.moon_up ? " with the Moon up" : ""}${h.beyond_model ? " — fainter than the model allows, so the darkest class" : ""}`
-      : `Nothing logged this hour narrows it down${h.uninformative.length ? ` (${h.uninformative.map(esc).join(", ")} ${h.uninformative.length > 1 ? "are" : "is"} visible under any sky)` : ""} — kept your setting`;
-    return `<div class="lp-row ${h.estimated ? "" : "asis"}"><div class="hr">${h.hour}<small>${h.n_items} logged</small></div>
-      <div><span class="lp-badge"><i style="background:${BORTLE_COLORS[h.bortle]}"></i>${h.estimated ? "Bortle " + h.bortle + " or darker" : "Bortle " + h.bortle + " (as set)"}</span>
-      <div class="lp-why">${why}${h.inconsistent.length ? ` · ignored: ${h.inconsistent.map(esc).join(", ")} (below the horizon then)` : ""}</div>
-      <div class="lp-items">${h.items.map(i => `<div class="lp-item"><span class="nm"><i style="background:${CAT_COLORS[i.kind]}"></i>${esc(i.name)} <small>${i.time}</small></span>
-        <span class="mg" title="catalogue magnitude → effective magnitude after haze at its altitude${i.kind === "dso" ? " and size penalty" : ""}${i.kind === "constellation" ? " (faintest of the ~half pattern stars needed)" : ""}">${i.mag != null ? `mag ${i.mag.toFixed(1)}` : ""}${i.eff_mag != null && i.mag != null && Math.abs(i.eff_mag - i.mag) >= 0.05 ? ` → ${i.eff_mag.toFixed(1)}` : ""}${i.max_bortle && i.max_bortle < 9 ? ` · ≤B${i.max_bortle}` : i.max_bortle === 9 ? " · any sky" : ""}</span></div>`).join("")}</div>
-      <div class="lp-strip" title="Faintest magnitude visible under each Bortle class at this time (twilight and Moon included). Crossed-out classes would have hidden ${h.estimated ? esc(h.evidence) : "nothing logged"}.">${h.limits.map((l, k) => `<span class="${h.ok[k] ? "ok" : "no"}${k + 1 === state.session.bortle ? " set" : ""}"><b>B${k + 1}</b>${l.toFixed(1)}</span>`).join("")}</div></div></div>`;
+  const nightsHtml = lp.nights.map(n => {
+    const curNight = n.session_id === state.session?.id;
+    const sum = n.overall.bortle && n.overall.bortle < n.set_bortle
+      ? `<div class="lp-summary"><span>What you saw needs a darker sky than the <b>Bortle ${n.set_bortle}</b> set for this night — at least <b>Bortle ${n.overall.bortle}</b> at its best.</span>${curNight ? `<button class="btn ghost sm" id="applyBortle" data-b="${n.overall.bortle}">Use ${n.overall.bortle}</button>` : ""}</div>` : "";
+    return (many ? `<div class="lp-night"><b>${esc(n.date)}</b> · ${esc(n.place || "site")} · set Bortle ${n.set_bortle} · ${n.n_items} logged${n.overall.bortle ? ` · <span style="color:var(--accent)">Bortle ${n.overall.bortle} or darker</span>` : ""}</div>` : "")
+      + sum + `<div class="lp-table">${n.by_hour.map(h => hourRow(h, n.set_bortle)).join("")}</div>`;
   }).join("");
-  const o = lp.overall;
-  const summary = o.bortle && o.bortle < o.set_bortle
-    ? `<div class="lp-summary"><span>What you saw needs a darker sky than the <b>Bortle ${o.set_bortle}</b> you set — at least <b>Bortle ${o.bortle}</b> at its best.</span><button class="btn ghost sm" id="applyBortle" data-b="${o.bortle}">Use ${o.bortle}</button></div>` : "";
-  el.innerHTML = `${cards}
-    <div class="st-h">By category · naked-eye objects up during your window</div>${cats}
-    <div class="st-h">Sky coverage</div>
+  el.innerHTML = `${head}${cards}
+    <div class="st-h">By category · naked-eye objects up during your ${many ? "observing hours" : "window"}</div>${cats}
+    <div class="st-h">Sky coverage${many ? " · every night combined" : ""}</div>
     <canvas class="cov-map" id="covMap"></canvas>
     <div class="cov-legend"><span><i style="background:#2c3a6e"></i>Rose above 20°</span><span><i style="background:#18203c"></i>Above horizon (low)</span><span><i style="background:#0b0b0b;border:1px solid #222"></i>Never up</span><span><i style="background:#f5c86a;border-radius:50%"></i>Logged</span></div>
-    <div class="st-h">Light pollution by hour · from what you saw</div>
-    ${summary}
-    <div class="lp-legend"><span>mag <b>catalogue → effective</b> (after haze / size)</span><span><i style="background:rgba(95,224,168,.25)"></i>B-class thresholds you passed</span><span><i style="background:rgba(255,107,138,.18)"></i>would have hidden it</span><span><i style="border:1px solid rgba(245,200,106,.8)"></i>your setting</span></div>
-    <div class="lp-table">${rows}</div>
-    <div class="note-muted">Each logged object is checked at its logged time against every Bortle class, accounting for its altitude (haze), size (diffuse objects are harder), twilight and moonlight. The hour's value is the brightest sky that still lets you see its most demanding object — an upper bound: your sky was at least that dark. Constellations count as seen when about half of their pattern stars are visible.</div>`;
+    <div class="st-h">Light pollution by hour · from what you saw${many ? " · night by night" : ""}</div>
+    <div class="lp-legend"><span>mag <b>catalogue → effective</b> (after haze / size)</span><span><i style="background:rgba(95,224,168,.25)"></i>B-class thresholds you passed</span><span><i style="background:rgba(255,107,138,.18)"></i>would have hidden it</span><span><i style="border:1px solid rgba(245,200,106,.8)"></i>the night's setting</span></div>
+    ${nightsHtml}
+    <div class="note-muted">Each logged object is checked at its logged time against every Bortle class, accounting for its altitude (haze), size (diffuse objects are harder), twilight and moonlight. The hour's value is the brightest sky that still lets you see its most demanding object — an upper bound: your sky was at least that dark. Constellations count as seen when about half of their pattern stars are visible. Objects seen through binoculars or a telescope are judged with the optics' extra reach (≈ 5·log₁₀(aperture ÷ 7 mm) − 0.6 mag), so they only count as evidence if even the optics needed a dark sky.${many ? " With several nights, objects are counted once however often you logged them, and sky coverage is everything that rose on any of the nights." : ""}</div>`;
   drawCoverage(st);
   $("#applyBortle")?.addEventListener("click", e => { state.bortle = +e.target.dataset.b; syncInputs(); onInputsChanged(0); toast(`Light pollution set to Bortle ${state.bortle}`); });
 }
+$("#statsBody").addEventListener("click", e => {
+  if (e.target.id === "statsFilters") { $$(".tab").find(t => t.dataset.tab === "log").click(); $("#lfQ").focus(); }
+});
 function drawCoverage(st) {
   const c = $("#covMap"); if (!c) return;
   const dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
@@ -976,13 +1255,13 @@ function drawCoverage(st) {
 const ck = { items: [], kind: "all", status: "all", showAll: false };
 async function loadChecklist() { try { ck.items = await (await fetch("/api/checklist")).json(); } catch { ck.items = []; } }
 function seenMap() {
-  // earliest date each object was logged, across saved sessions and tonight's (possibly unsaved) log
-  const m = new Map();
-  const add = (sess) => { for (const it of sess?.items || []) {
-    const k = it.kind + ":" + it.ref, d = sess.date;
-    if (!m.has(k) || d < m.get(k)) m.set(k, d);
-  } };
-  state.history.forEach(add); add(state.session);
+  // filled automatically from every observation in the database (any night, any optics) …
+  const m = new Map(Object.entries(state.seen || {}).map(([k, v]) => [k, { ...v }]));
+  // … plus anything logged this instant that the database summary hasn't caught up with yet
+  for (const it of state.session?.items || []) {
+    const k = it.kind + ":" + it.ref;
+    if (!m.has(k)) m.set(k, { first: state.session.date, last: state.session.date, times: 1, optics: [it.optics || "naked-eye"] });
+  }
   return m;
 }
 function upNow(it) {
@@ -1012,7 +1291,7 @@ function renderChecklist() {
     return `<div class="ck-item ${i.seenOn ? "seen" : ""}" data-focus="${i.kind}:${esc(String(i.ref))}"${i.up ? "" : ' data-noup="1"'}>
       <span class="ck-rank">${i.rank}</span><span class="ck-box">${i.seenOn ? "✓" : ""}</span>
       <div class="main"><div class="t">${esc(i.name)}</div><div class="s">${meta}</div>
-      <div class="s">${i.seenOn ? `Seen ${i.seenOn} · ` : ""}${where}</div></div>${btn}</div>`;
+      <div class="s">${i.seenOn ? `<span class="ck-seen">Seen ${i.seenOn.first}${i.seenOn.times > 1 ? ` · ${i.seenOn.times}×` : ""}${i.seenOn.optics.some(o => o !== "naked-eye") ? ` · ${i.seenOn.optics.map(o => OPTICS[o]?.toLowerCase() || o).join(", ")}` : ""}</span> · ` : ""}${where}</div></div>${btn}</div>`;
   }).join("") : `<div class="empty">Nothing here with these filters.</div>`)
     + (!ck.showAll && list.length > LIMIT ? `<button class="btn ghost sm ck-more" id="ckMore">Show all ${list.length}</button>` : "");
 }
@@ -1029,19 +1308,29 @@ $("#ckList").addEventListener("click", e => {
   const [k, r] = row.dataset.focus.split(":"); focusObject({ kind: k, ref: k === "star" ? +r : r });
 });
 
-$("#sessNotes").addEventListener("input", e => { state.session.notes = e.target.value; markDirty(); });
+$("#sessNotes").addEventListener("input", e => { state.session.notes = e.target.value; patchSession({ notes: state.session.notes }); });
 $$(".stars-rate").forEach(el => el.addEventListener("click", e => {
   const b = e.target.closest("button"); if (!b) return;
-  const k = el.dataset.key, v = +b.dataset.v; state.session[k] = state.session[k] === v ? 0 : v; markDirty(); renderLog();
+  const k = el.dataset.key, v = +b.dataset.v; state.session[k] = state.session[k] === v ? 0 : v;
+  patchSession({ [k]: state.session[k] }); renderLog();
 }));
-$("#saveBtn").onclick = () => saveSession(false);
+$("#saveBtn").onclick = async () => {
+  await flush();
+  if (sync.failed) return toast("Couldn't reach the app — your changes are kept and will be retried");
+  toast("Everything is saved in " + (state.logFile || "skylog.db"));
+};
 $("#exportBtn").onclick = e => { e.stopPropagation(); $("#exportMenu").classList.toggle("on"); };
 document.addEventListener("click", () => $("#exportMenu").classList.remove("on"));
 $("#exportMenu").addEventListener("click", async e => {
   const b = e.target.closest("button"); if (!b) return;
   if (b.dataset.fmt === "png") return exportImage();
-  if (!state.session.id || state.dirty) await saveSession(true);
-  if (!state.session.id) return toast("Log something first");
+  await flush();
+  if (b.dataset.fmt === "filtered") {   // the whole log as currently filtered
+    const a = document.createElement("a"); a.href = "/api/db/export.csv?" + filterParams(); a.download = "";
+    document.body.appendChild(a); a.click(); a.remove();
+    return toast(`Exported ${logList.data?.total ?? ""} observations — a copy is also in ${state.dataDir ? state.dataDir + "/exports" : "exports/"}`);
+  }
+  if (!state.session.persisted) return toast("Log something first");
   const a = document.createElement("a"); a.href = `/api/observations/${state.session.id}/export?fmt=${b.dataset.fmt}`; a.download = "";
   document.body.appendChild(a); a.click(); a.remove();
   toast("Exported — a copy is also in " + (state.dataDir ? state.dataDir + "/exports" : "exports/"));
@@ -1054,7 +1343,7 @@ function renderSkyImage(w, h, view = { zoom: 1, px: 0, py: 0 }, opts = {}) {
   const off = document.createElement("canvas"); off.width = w * 2; off.height = h * 2;
   const saved = { ctx, W, H, DPR, view: state.view, hl: state.highlightLogged, sel: state.selected };
   ctx = off.getContext("2d"); W = w; H = h; DPR = 2;
-  state.view = view; state.highlightLogged = state.session.items.length > 0; state.selected = null;
+  state.view = view; state.highlightLogged = Object.values(loggedSets()).some(x => x.size > 0); state.selected = null;
   suppressLabels = !!opts.noLabels;
   try { draw(); } finally {
     suppressLabels = false;
@@ -1185,7 +1474,8 @@ async function exportImage() {
       let name = it.name; while (c.measureText(name).width > maxW - 120 && name.length > 3) name = name.slice(0, -2) + "…";
       c.fillText(name, x0 + 16, y);
       c.font = `400 12px ${F}`; c.fillStyle = "#8a8a8a"; c.textAlign = "right";
-      c.fillText(it.time + (up ? "" : " · not up now"), x0 + maxW, y); c.textAlign = "left";
+      const opt = it.optics && it.optics !== "naked-eye" ? opticsLabel(it.optics, it.aperture_mm) + " · " : "";
+      c.fillText(opt + it.time + (up ? "" : " · not up now"), x0 + maxW, y); c.textAlign = "left";
       y += 22;
     }
     y += 8;
@@ -1206,28 +1496,252 @@ async function exportImage() {
 }
 $("#snapBtn").onclick = () => exportImage();
 
+/* ------------------------------------------------- UI: observation database */
+// (filter state `db.f` is shared with the log list — see UI: log)
+const KIND_LABEL = { planet: "Planet", dso: "Deep-sky", constellation: "Const.", star: "Star" };
+function conName(id) { return (id && state.sky?.conById.get(id)?.name) || id || ""; }
+async function dbLoad() {
+  const q = new URLSearchParams({ ...db.f, offset: db.offset, limit: db.limit });
+  for (const [k, v] of [...q]) if (v === "") q.delete(k);
+  try {
+    const r = await fetch("/api/db/observations?" + q);
+    db.data = await r.json();
+    if (!r.ok) throw new Error(db.data.error);
+  } catch (e) { $("#dbRows").innerHTML = `<tr><td colspan="11" class="db-empty">Couldn't load: ${esc(e.message)}</td></tr>`; return; }
+  dbRender();
+}
+function dbCountRefresh() {   // something was saved: refresh the log list and the checklist ticks
+  requestLogList(); loadSeen();
+}
+function dbRender() {
+  const d = db.data; if (!d) return;
+  $("#dbSummary").textContent = `${d.counts.active} observations across ${d.counts.nights} night${d.counts.nights === 1 ? "" : "s"}` +
+    (d.counts.removed ? ` · ${d.counts.removed} removed (restorable)` : "") + ` · stored in ${state.logFile || "skylog.db"}`;
+  syncFilterControls();
+  $("#dbKinds").innerHTML = `<span><b>${d.total}</b> match</span>` +
+    Object.entries(d.by_kind).map(([k, n]) => `<span>${{ planet: "Planets & Moon", dso: "Deep-sky", constellation: "Constellations", star: "Stars" }[k] || k}: <b>${n}</b></span>`).join("");
+  $$(".db-table th[data-sort]").forEach(th => {
+    th.classList.toggle("sorted", th.dataset.sort === db.f.sort);
+    th.classList.toggle("asc", th.dataset.sort === db.f.sort && db.f.dir === "asc");
+  });
+  $("#dbRows").innerHTML = d.rows.length ? d.rows.map(r => {
+    const o = r.optics || "naked-eye", removed = !!r.deleted_at;
+    const desig = r.kind === "dso" && r.desig ? r.desig.split(" · ")[0] : r.kind === "star" && r.ref ? `HIP ${r.ref}` : "";
+    return `<tr data-id="${esc(r.id)}" class="${db.sel.has(r.id) ? "sel" : ""}${removed ? " removed" : ""}">
+      <td class="ck"><input type="checkbox" class="rowck"${db.sel.has(r.id) ? " checked" : ""}></td>
+      <td>${esc(r.date)}</td><td>${esc(r.time || "")}</td>
+      <td class="obj"><b>${esc(r.name)}</b>${desig && desig !== r.name ? `<small>${esc(desig)}</small>` : ""}</td>
+      <td><span class="db-chip ${r.kind}">${r.ref === "moon" ? "Moon" : KIND_LABEL[r.kind] || r.kind}</span></td>
+      <td>${esc(conName(r.kind === "constellation" ? r.ref : r.con))}</td>
+      <td class="num">${r.mag != null ? (+r.mag).toFixed(1) : ""}</td>
+      <td><div class="opt-cell"><select class="opt">${Object.entries(OPTICS).map(([k, v]) => `<option value="${k}"${k === o ? " selected" : ""}>${v}</option>`).join("")}</select>
+        <input class="ap" type="number" min="5" max="2000" placeholder="mm" value="${r.aperture_mm ?? ""}"${o === "naked-eye" ? " hidden" : ""}></div></td>
+      <td>${esc(r.place || "")}</td>
+      <td><input class="note" value="${esc(r.notes || "")}" placeholder="—"></td>
+      <td class="act">${removed ? `<button class="btn ghost sm" data-act="restore">Restore</button>` : `<button class="btn ghost sm" data-act="open" title="Open this night on the sky">Night</button> <button class="btn ghost sm" data-act="remove" title="Remove (restorable)">Remove</button>`}</td>
+    </tr>`;
+  }).join("") : `<tr><td colspan="11" class="db-empty">${d.counts.active || d.counts.removed ? "Nothing matches these filters." : "No observations yet — log something on the sky."}</td></tr>`;
+  $("#dbAll").checked = d.rows.length > 0 && d.rows.every(r => db.sel.has(r.id));
+  const from = d.total ? d.offset + 1 : 0, to = Math.min(d.offset + d.rows.length, d.total);
+  $("#dbPager").innerHTML = `<span>${from}–${to} of ${d.total}</span><div class="btns">
+    <button class="btn ghost sm" data-page="-1"${d.offset <= 0 ? " disabled" : ""}>‹ Previous</button>
+    <button class="btn ghost sm" data-page="1"${to >= d.total ? " disabled" : ""}>Next ›</button></div>`;
+  dbRenderBulk();
+}
+function dbRenderBulk() {
+  $("#dbBulk").hidden = db.sel.size === 0;
+  $("#dbSel").textContent = db.sel.size;
+  $("#dbBulkAp").hidden = $("#dbBulkOptics").value === "naked-eye";
+}
+function dbOpen() {
+  $("#dbView").hidden = false; closePopover();
+  flush().then(dbLoad);   // make sure anything pending from the log is in the database first
+  setTimeout(() => $("#dbQ").focus(), 50);
+}
+async function dbClose() {
+  $("#dbView").hidden = true;
+  for (const t of db.patchT.values()) clearTimeout(t);
+  await dbFlushPatches();
+  if (db.changed) { db.changed = false; await refreshFromServer(); loadSeen(); }
+  else requestLogList(0);
+}
+const dbPending = new Map();
+function dbPatch(row, fields) {
+  // edits in the table are saved per row, shortly after you stop typing
+  const p = dbPending.get(row.id) || { sid: row.session_id, fields: {} };
+  Object.assign(p.fields, fields); dbPending.set(row.id, p);
+  clearTimeout(db.patchT.get(row.id));
+  db.patchT.set(row.id, setTimeout(dbFlushPatches, 600));
+  db.changed = true;
+}
+async function dbFlushPatches() {
+  const all = [...dbPending]; dbPending.clear();
+  for (const [id, p] of all) {
+    try { await api(`/api/items/${id}`, { session_id: p.sid, fields: p.fields }); }
+    catch (e) { toast("Couldn't save edit: " + e.message); dbPending.set(id, p); }
+  }
+}
+async function dbBulk(action, fields) {
+  const ids = [...db.sel]; if (!ids.length) return;
+  await dbFlushPatches();
+  try { await api("/api/db/bulk", { ids, action, fields }); }
+  catch (e) { return toast("Couldn't update: " + e.message); }
+  db.changed = true;
+  const n = ids.length;
+  if (action === "delete") toast(`Removed ${n} observation${n === 1 ? "" : "s"}`, { label: "Undo", fn: async () => { await api("/api/db/bulk", { ids, action: "restore" }); dbLoad(); } });
+  else if (action === "restore") toast(`Restored ${n} observation${n === 1 ? "" : "s"}`);
+  else toast(`Updated ${n} observation${n === 1 ? "" : "s"}`);
+  db.sel.clear(); dbLoad();
+}
+const rowOf = el => db.data.rows.find(r => r.id === el.closest("tr").dataset.id);
+$("#dbClose").onclick = dbClose;
+let dbQT = null;
+$("#dbQ").addEventListener("input", e => { clearTimeout(dbQT); dbQT = setTimeout(() => setFilter({ q: e.target.value.trim() }), 250); });
+$(".db-filters").addEventListener("change", e => {
+  const k = e.target.dataset.f; if (k) setFilter({ [k]: e.target.value });
+});
+$("#dbReset").onclick = () => setFilter({ ...DBF0 });
+$$(".db-table th[data-sort]").forEach(th => th.onclick = () => {
+  const k = th.dataset.sort;
+  setFilter(db.f.sort === k ? { dir: db.f.dir === "asc" ? "desc" : "asc" }
+    : { sort: k, dir: ["name", "mag", "kind", "con", "place", "optics"].includes(k) ? "asc" : "desc" });
+});
+$("#dbPager").addEventListener("click", e => {
+  const b = e.target.closest("[data-page]"); if (!b || b.disabled) return;
+  db.offset = Math.max(0, db.offset + +b.dataset.page * db.limit); dbLoad();
+  $(".db-table-wrap").scrollTop = 0;
+});
+$("#dbAll").addEventListener("change", e => {
+  for (const r of db.data?.rows || []) e.target.checked ? db.sel.add(r.id) : db.sel.delete(r.id);
+  dbRender();
+});
+$("#dbRows").addEventListener("change", e => {
+  const row = e.target.closest("tr") && rowOf(e.target); if (!row) return;
+  if (e.target.classList.contains("rowck")) {
+    e.target.checked ? db.sel.add(row.id) : db.sel.delete(row.id);
+    e.target.closest("tr").classList.toggle("sel", e.target.checked);
+    $("#dbAll").checked = db.data.rows.every(r => db.sel.has(r.id));
+    return dbRenderBulk();
+  }
+  if (e.target.classList.contains("opt")) {
+    row.optics = e.target.value;
+    row.aperture_mm = row.optics === "naked-eye" ? null : (row.aperture_mm || +state.optics[row.optics] || null);
+    dbPatch(row, { optics: row.optics, aperture_mm: row.aperture_mm });
+    const ap = e.target.closest("tr").querySelector(".ap");
+    ap.hidden = row.optics === "naked-eye"; ap.value = row.aperture_mm ?? "";
+  }
+});
+$("#dbRows").addEventListener("input", e => {
+  const row = e.target.closest("tr") && rowOf(e.target); if (!row) return;
+  if (e.target.classList.contains("note")) { row.notes = e.target.value; dbPatch(row, { notes: row.notes }); }
+  if (e.target.classList.contains("ap")) { row.aperture_mm = +e.target.value || null; dbPatch(row, { aperture_mm: row.aperture_mm }); }
+});
+$("#dbRows").addEventListener("click", async e => {
+  const b = e.target.closest("[data-act]"); if (!b) return;
+  const row = rowOf(b);
+  if (b.dataset.act === "remove" || b.dataset.act === "restore") {
+    const del = b.dataset.act === "remove";
+    try { await api(`/api/items/${row.id}/${del ? "delete" : "restore"}`); } catch (err) { return toast("Couldn't update: " + err.message); }
+    db.changed = true;
+    if (del) toast(`Removed ${row.name}`, { label: "Undo", fn: async () => { await api(`/api/items/${row.id}/restore`); db.changed = true; dbLoad(); } });
+    else toast(`Restored ${row.name}`);
+    return dbLoad();
+  }
+  if (b.dataset.act === "open") {
+    await dbClose();
+    await refreshFromServer();
+    Object.assign(state, { date: row.date, place: row.place || state.place });
+    const night = state.history.find(h => h.id === row.session_id);
+    if (night) Object.assign(state, { lat: night.lat, lon: night.lon, tz: night.tz ?? state.tz, bortle: night.bortle ?? state.bortle });
+    if (row.time) { const [hh, mm] = row.time.split(":").map(Number); state.minutes = ((hh + 12) % 24) * 60 + mm; }
+    state.session = null; syncInputs(); onInputsChanged();
+    $$(".tab").find(t => t.dataset.tab === "log").click();
+    toast(`Night of ${row.date} · ${row.name} at ${row.time}`);
+  }
+});
+$("#dbBulkOptics").addEventListener("change", dbRenderBulk);
+$("#dbBulkApply").onclick = () => {
+  const optics = $("#dbBulkOptics").value;
+  const aperture_mm = optics === "naked-eye" ? null : (+$("#dbBulkAp").value || +state.optics[optics] || null);
+  dbBulk("update", { optics, aperture_mm });
+};
+$("#dbBulkRemove").onclick = () => dbBulk("delete");
+$("#dbBulkRestore").onclick = () => dbBulk("restore");
+$("#dbBulkClear").onclick = () => { db.sel.clear(); dbRender(); };
+$("#dbExport").onclick = async () => {
+  await dbFlushPatches();
+  const q = new URLSearchParams(db.f);
+  for (const [k, v] of [...q]) if (v === "") q.delete(k);
+  const a = document.createElement("a"); a.href = "/api/db/export.csv?" + q; a.download = "";
+  document.body.appendChild(a); a.click(); a.remove();
+  toast(`Exported ${db.data?.total ?? ""} observations — a copy is also in ${state.dataDir ? state.dataDir + "/exports" : "exports/"}`);
+};
+
+/* -------------------------------------------------- UI: optics selector */
+function renderOptics() {
+  const m = state.optics.mode;
+  $$("#opticsSeg button").forEach(b => b.classList.toggle("active", b.dataset.o === m));
+  $("#apWrap").hidden = m === "naked-eye";
+  if (m !== "naked-eye" && document.activeElement !== $("#opticsAp")) $("#opticsAp").value = state.optics[m];
+}
+$("#opticsSeg").addEventListener("click", e => {
+  const b = e.target.closest("button"); if (!b) return;
+  state.optics.mode = b.dataset.o; renderOptics(); saveSettings();
+  afterLogChange();   // ✓ marks depend on the optics
+  toast(`Logging with ${opticsLabel(state.optics.mode, state.optics.mode === "naked-eye" ? null : state.optics[state.optics.mode])}`);
+});
+$("#opticsAp").addEventListener("input", e => {
+  const v = +e.target.value; if (!(v >= 5 && v <= 2000)) return;
+  state.optics[state.optics.mode] = v; saveSettings();
+});
+
 /* -------------------------------------------------------- UI: history */
+function historyList() {
+  // saved nights, with tonight's live copy (it saves continuously) in place of its stored one
+  const s = state.session, list = state.history.filter(h => h.id !== s?.id);
+  if (s && (s.persisted || s.items.length)) list.push(s);
+  return list.sort((a, b) => (b.date || "").localeCompare(a.date || "") || (b.created || "").localeCompare(a.created || ""));
+}
+state.deletedNights = []; state.showDeleted = false;
 function renderHistory() {
-  const el = $("#histList");
-  if (!state.history.length) { el.innerHTML = `<div class="empty"><div class="big">🔭</div>No saved sessions yet.</div>`; return; }
-  el.innerHTML = state.history.map(h => {
+  const el = $("#histList"), list = historyList();
+  const deletedBtn = `<button class="btn ghost sm removed-toggle" id="deletedToggle">${state.showDeleted ? "Hide deleted nights" : "Deleted nights…"}</button>`
+    + (state.showDeleted ? (state.deletedNights.length ? state.deletedNights.map(d => `<div class="removed-item"><span>${esc(d.date)} <small class="muted">${esc(d.place || "")} · ${d.items.length} logged</small></span><button class="btn ghost sm" data-restore-night="${esc(d.id)}">Restore</button></div>`).join("")
+      : `<div class="muted small" style="padding:6px 2px">No deleted nights.</div>`) : "");
+  if (!list.length) { el.innerHTML = `<div class="empty"><div class="big">🔭</div>No saved sessions yet.</div>` + deletedBtn; return; }
+  el.innerHTML = list.map(h => {
     const cur = state.session?.id === h.id;
     const tags = h.items.slice(0, 8).map(i => `<span>${esc(i.name)}</span>`).join("") + (h.items.length > 8 ? `<span>+${h.items.length - 8}</span>` : "");
-    return `<div class="hist ${cur ? "cur" : ""}" data-id="${h.id}"><div class="h1"><span>${esc(h.date)}</span><button class="del" title="Delete session"><svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg></button></div>
+    return `<div class="hist ${cur ? "cur" : ""}" data-id="${h.id}"><div class="h1"><span>${esc(h.date)}</span><button class="del" title="Delete night (restorable)"><svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg></button></div>
       <div class="h2">${esc(h.place || "Custom site")} · Bortle ${h.bortle} · ${h.items.length} logged</div><div class="tags">${tags}</div></div>`;
-  }).join("");
+  }).join("") + deletedBtn;
+}
+async function setNightDeleted(id, deleted) {
+  await flush();
+  await api(`/api/sessions/${id}/${deleted ? "delete" : "restore"}`);
+  await loadHistory();
+  if (deleted && state.session?.id === id) { state.session = null; ensureSession(); }
+  else if (!deleted && state.session && !state.session.persisted) ensureSession();   // restored night may be tonight
+  if (state.showDeleted) state.deletedNights = await (await fetch("/api/sessions/deleted")).json();
+  renderLog(); renderHistory(); draw();
 }
 $("#histList").addEventListener("click", async e => {
-  const card = e.target.closest(".hist"); if (!card) return;
-  const h = state.history.find(x => x.id === card.dataset.id);
-  if (e.target.closest(".del")) {
-    if (!confirm(`Delete the session from ${h.date}?`)) return;
-    await fetch(`/api/observations/${h.id}`, { method: "DELETE" });
-    state.history = state.history.filter(x => x.id !== h.id);
-    if (state.session?.id === h.id) { delete state.session.id; state.session.items = []; state.dirty = false; renderLog(); draw(); }
-    renderHistory(); toast("Session deleted"); return;
+  if (e.target.id === "deletedToggle") {
+    state.showDeleted = !state.showDeleted;
+    if (state.showDeleted) { try { state.deletedNights = await (await fetch("/api/sessions/deleted")).json(); } catch { state.deletedNights = []; } }
+    return renderHistory();
   }
-  if (state.dirty) await saveSession(true);
+  const rn = e.target.closest("[data-restore-night]");
+  if (rn) { await setNightDeleted(rn.dataset.restoreNight, false); return toast("Night restored"); }
+  const card = e.target.closest(".hist"); if (!card) return;
+  const h = historyList().find(x => x.id === card.dataset.id);
+  if (e.target.closest(".del")) {
+    if (!confirm(`Delete the night of ${h.date}? You can restore it from "Deleted nights".`)) return;
+    try { await setNightDeleted(h.id, true); } catch (err) { return toast("Couldn't delete: " + err.message); }
+    toast(`Deleted the night of ${h.date}`, { label: "Undo", fn: () => setNightDeleted(h.id, false) });
+    return;
+  }
+  await flush();
   Object.assign(state, { date: h.date, lat: h.lat, lon: h.lon, place: h.place, tz: h.tz ?? state.tz, bortle: h.bortle });
   const first = h.items[0];
   if (first?.time) { const [hh, mm] = first.time.split(":").map(Number); state.minutes = ((hh + 12) % 24) * 60 + mm; }
@@ -1270,9 +1784,10 @@ let settingsT = null;
 function saveSettings() {
   const settings = {
     location: { place: state.place, lat: state.lat, lon: state.lon, tz: state.tz, bortle: state.bortle },
-    layers: state.layers, highlightLogged: state.highlightLogged, showLogged: state.showLogged,
+    layers: state.layers, highlightLogged: state.highlightLogged, showLogged: state.showLogged, optics: state.optics,
   };
   store.set("inputs", settings.location); store.set("layers", state.layers); store.set("hlLogged", state.highlightLogged);
+  store.set("optics", state.optics);
   clearTimeout(settingsT);
   settingsT = setTimeout(() => fetch("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(settings) }).catch(() => {}), 400);
 }
@@ -1283,6 +1798,7 @@ async function loadSettings() {
     if (s.layers) for (const k in state.layers) Object.assign(state.layers[k], s.layers[k] || {});
     if (typeof s.highlightLogged === "boolean") state.highlightLogged = s.highlightLogged;
     if (typeof s.showLogged === "boolean") state.showLogged = s.showLogged;
+    if (s.optics && OPTICS[s.optics.mode]) Object.assign(state.optics, s.optics);
   } catch { /* fall back to browser storage */ }
 }
 
@@ -1470,7 +1986,84 @@ $("#layers").addEventListener("input", e => {
   saveSettings(); draw();
 });
 
+/* ------------------------------------------- printable monthly sky maps (PDF) */
+const BORTLE_NAMES = ["", "Excellent dark site", "Truly dark site", "Rural sky", "Rural/suburban transition", "Suburban sky",
+  "Bright suburban sky", "Suburban/urban transition", "City sky", "Inner-city sky"];
+const mapsOpts = { year: new Date().getFullYear(), months: "all", hours: [20, 22, 0], bortle: 5,
+  binoculars: null, telescope: null, mark: { "naked-eye": true, binoculars: true, telescope: true }, paper: "a4",
+  ...store.get("skymaps", {}) };
+function mapsOpen() {
+  const o = mapsOpts;
+  const tzs = (state.tz >= 0 ? "+" : "") + state.tz;
+  $("#mapsWhere").innerHTML = `For <b>${esc(state.place || "Custom site")}</b> · ${Math.abs(state.lat).toFixed(2)}°${state.lat >= 0 ? "N" : "S"} `
+    + `${Math.abs(state.lon).toFixed(2)}°${state.lon >= 0 ? "E" : "W"} · UTC${tzs} <span class="muted">— change the location in the left panel</span>`;
+  $("#mapsYear").value = o.year;
+  $("#mapsMonths").innerHTML = `<option value="all">Whole year (12 months)</option>` +
+    Array.from({ length: 12 }, (_, i) => `<option value="${i + 1}">${new Date(2000, i, 1).toLocaleString(undefined, { month: "long" })} only</option>`).join("");
+  $("#mapsMonths").value = String(o.months);
+  $$(".maps-hours select").forEach((el, i) => {
+    el.innerHTML = Array.from({ length: 24 }, (_, k) => (k + 12) % 24)
+      .map(h => `<option value="${h}">${String(h).padStart(2, "0")}:00 (${h % 12 || 12} ${h < 12 ? "AM" : "PM"})</option>`).join("");
+    el.value = o.hours[i];
+  });
+  $("#mapsBortle").value = o.bortle; mapsBortleLabel();
+  $("#mapsBino").value = o.binoculars ?? state.optics.binoculars ?? 50;
+  $("#mapsScope").value = o.telescope ?? state.optics.telescope ?? 200;
+  $$("[data-mark]").forEach(el => { el.checked = o.mark[el.dataset.mark] !== false; });
+  $("#mapsPaper").value = o.paper;
+  $("#mapsDlg").hidden = false;
+  $("#mapsGo").focus();
+}
+function mapsBortleLabel() { const b = +$("#mapsBortle").value; $("#mapsBortleVal").textContent = `Bortle ${b} · ${BORTLE_NAMES[b]}`; }
+function mapsRead() {
+  Object.assign(mapsOpts, {
+    year: +$("#mapsYear").value || new Date().getFullYear(), months: $("#mapsMonths").value,
+    hours: $$(".maps-hours select").map(el => +el.value), bortle: +$("#mapsBortle").value,
+    binoculars: +$("#mapsBino").value || 50, telescope: +$("#mapsScope").value || 200,
+    mark: Object.fromEntries($$("[data-mark]").map(el => [el.dataset.mark, el.checked])), paper: $("#mapsPaper").value,
+  });
+  store.set("skymaps", mapsOpts);
+}
+async function mapsGenerate() {
+  mapsRead();
+  const o = mapsOpts, btn = $("#mapsGo");
+  if (new Set(o.hours).size < 3) { $("#mapsStatus").textContent = "Pick three different hours."; return; }
+  btn.disabled = true; btn.textContent = "Drawing…";
+  $("#mapsStatus").textContent = o.months === "all" ? "Computing 12 months of skies — a few seconds…" : "Computing…";
+  try {
+    const r = await fetch("/api/skymaps", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
+      year: o.year, months: o.months === "all" ? null : [+o.months], hours: o.hours, bortle: o.bortle,
+      lat: state.lat, lon: state.lon, tz: state.tz, place: state.place,
+      aperture: { binoculars: o.binoculars, telescope: o.telescope }, mark: o.mark, paper: o.paper,
+    }) });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
+    const blob = await r.blob();
+    const name = (r.headers.get("Content-Disposition") || "").match(/filename="([^"]+)"/)?.[1] || "Skylog-sky-maps.pdf";
+    const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name;
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    const saved = decodeURIComponent(r.headers.get("X-Saved-To") || "");
+    $("#mapsStatus").textContent = `Downloaded ${name}` + (saved ? ` — a copy is in ${saved.replace(/\/[^/]*$/, "")}` : "");
+    toast("Sky maps PDF downloaded");
+  } catch (e) {
+    $("#mapsStatus").textContent = "Couldn't make the PDF: " + e.message;
+  } finally { btn.disabled = false; btn.textContent = "Download PDF"; }
+}
+function mapsClose() { mapsRead(); $("#mapsDlg").hidden = true; }
+$("#mapsBtn").onclick = mapsOpen;
+$("#mapsClose").onclick = mapsClose;
+$("#mapsGo").onclick = mapsGenerate;
+$("#mapsBortle").addEventListener("input", mapsBortleLabel);
+$("#mapsDlg").addEventListener("click", e => { if (e.target.id === "mapsDlg") mapsClose(); });
+
 document.addEventListener("keydown", e => {
+  if (!$("#mapsDlg").hidden) {   // sky maps dialog open: Esc closes it, sky shortcuts are paused
+    if (e.key === "Escape") mapsClose();
+    return;
+  }
+  if (!$("#dbView").hidden) {   // database view open: Esc closes it, sky shortcuts are paused
+    if (e.key === "Escape") dbClose();
+    return;
+  }
   if (e.target.matches("input, textarea")) return;
   if (e.key === "Escape") closePopover();
   if (e.key === "h") {
@@ -1481,7 +2074,7 @@ document.addEventListener("keydown", e => {
   if (e.key === "ArrowRight" || e.key === "ArrowLeft") { state.minutes = Math.max(0, Math.min(1435, state.minutes + (e.key === "ArrowRight" ? 15 : -15))); $("#minutes").value = state.minutes; updateLabels(); requestSky(0); }
 });
 window.addEventListener("pagehide", () => {
-  if (state.dirty) navigator.sendBeacon?.("/api/observations", new Blob([JSON.stringify(state.session)], { type: "application/json" }));
+  flushWithBeacon();   // only the pending small changes — never a whole night
   navigator.sendBeacon?.("/api/bye?tab=" + TAB_ID, "");
 });
 /* heartbeat: the packaged app shuts down a while after its last tab closes */
@@ -1490,16 +2083,20 @@ async function ping() {
   try { const r = await (await fetch("/api/ping?tab=" + TAB_ID)).json(); state.dataDir = r.data_dir; state.logFile = r.log_file; } catch { /* server gone */ }
 }
 setInterval(ping, 10000);
-document.addEventListener("visibilitychange", () => { if (!document.hidden) ping(); });
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) { flush(); return; }
+  ping(); refreshFromServer();   // show what other tabs saved while this one was in the background
+});
 
 /* ------------------------------------------------------------- boot */
 (async function boot() {
   await Promise.all([loadSettings(), loadPlaces(), loadChecklist(), document.fonts?.load("400 12px Lato").catch(() => {})]);
   document.fonts?.ready.then(() => draw());
-  renderLayers(); renderCityList();
+  renderLayers(); renderCityList(); renderOptics();
   nowToInputs();
   syncInputs();
   await ping();
+  loadSeen();   // checklist ticks from every observation in the database
   await loadHistory();
   ensureSession();
   renderHistory();

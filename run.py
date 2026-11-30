@@ -18,7 +18,7 @@ import time
 import urllib.request
 import webbrowser
 
-from skylogger.paths import FROZEN, LOG_FILE
+from skylogger.paths import FROZEN, DB_FILE
 from skylogger.server import serve, presence, APP_ID
 
 DEFAULT_PORT = 8765
@@ -99,7 +99,7 @@ def main():
     url = f"http://{args.host}:{port}/"
 
     say(f"✦ Skylog running at {url}")
-    say(f"  Observations are saved to {LOG_FILE}")
+    say(f"  Observations are saved to {DB_FILE}")
     say("  Press Ctrl+C to stop." if not FROZEN else "  Close the browser tab to quit.")
 
     auto_exit = FROZEN and not args.keep_running and not args.no_browser

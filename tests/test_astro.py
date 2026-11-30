@@ -114,6 +114,28 @@ class StatsAndChecklistTests(unittest.TestCase):
         self.assertGreater(st["coverage"]["pct_up"], 50)
         self.assertLessEqual(st["coverage"]["pct_up"], st["coverage"]["max_possible"] + 1)
 
+    def test_optics_gain(self):
+        from skylogger.stats import optics_gain
+        self.assertEqual(optics_gain({"optics": "naked-eye"}), 0)
+        self.assertAlmostEqual(optics_gain({"optics": "binoculars", "aperture_mm": 50}), 3.67, places=1)
+        self.assertAlmostEqual(optics_gain({"optics": "telescope", "aperture_mm": 200}), 6.68, places=1)
+        self.assertGreater(optics_gain({"optics": "telescope"}), optics_gain({"optics": "binoculars"}))  # defaults
+
+    def test_optics_weaken_light_pollution_evidence(self):
+        from skylogger.stats import session_stats
+        def bortle_for(optics, aperture=None):
+            it = {"kind": "dso", "ref": "M31", "name": "Andromeda Galaxy", "time": "22:10", "optics": optics}
+            if aperture:
+                it["aperture_mm"] = aperture
+            row = session_stats(dict(self.SESSION, items=[it]))["light_pollution"]["by_hour"][0]
+            return row["items"][0]["max_bortle"], row["estimated"]
+        eye, eye_est = bortle_for("naked-eye")
+        bino, bino_est = bortle_for("binoculars", 50)
+        self.assertTrue(eye_est)
+        self.assertLessEqual(eye, 6)       # naked-eye Andromeda needs a fairly dark sky
+        self.assertEqual(bino, 9)          # through binoculars it is visible from anywhere ...
+        self.assertFalse(bino_est)         # ... so it tells us nothing and the hour keeps the setting
+
     def test_coverage_never_exceeds_latitude_maximum(self):
         from skylogger.stats import session_stats
         for lat in (19.08, 34.15, -33.9, 60.0):

@@ -50,6 +50,7 @@ def main():
         "--icon", ROOT / "assets" / "skylog.png",
         "--add-data", f"{ROOT / 'static'}{sep}static",
         "--add-data", f"{ROOT / 'data' / 'catalog.json'}{sep}data",
+        "--add-data", f"{ROOT / 'data' / 'fonts'}{sep}data/fonts",
         "--distpath", ROOT / "dist", "--workpath", ROOT / "build", "--specpath", ROOT / "build")
 
     exe = ROOT / "dist" / ("Skylog.exe" if os.name == "nt" else "Skylog")

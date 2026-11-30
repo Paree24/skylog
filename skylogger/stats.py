@@ -4,6 +4,7 @@
 * logged vs. available objects per category
 * light pollution (Bortle) inferred from what was actually seen, per hour
 """
+import json
 import math
 from datetime import datetime, timedelta, timezone
 
@@ -99,15 +100,34 @@ def object_components(item, jd, lat, lst, lk):
     return None
 
 
-def max_bortle_for(components, required, sun_alt, moon_alt, illum):
+DEFAULT_APERTURE = {"binoculars": 50.0, "telescope": 150.0}
+PUPIL_MM = 7.0        # dark-adapted eye
+OPTICS_LOSS = 0.6     # mag lost to glass, mirrors, obstruction and so on
+
+
+def optics_gain(item):
+    """How many magnitudes deeper the optics used for this observation reach than the naked eye.
+
+    Light grasp relative to a 7 mm pupil, 5·log10(D / 7 mm), minus ~0.6 mag of losses:
+    10×50 binoculars ≈ +3.4, a 200 mm telescope ≈ +6.7.
+    """
+    optics = item.get("optics") or "naked-eye"
+    if optics == "naked-eye":
+        return 0.0
+    d = float(item.get("aperture_mm") or DEFAULT_APERTURE.get(optics, 50.0))
+    return max(0.0, 5 * math.log10(max(d, PUPIL_MM) / PUPIL_MM) - OPTICS_LOSS)
+
+
+def max_bortle_for(components, required, sun_alt, moon_alt, illum, gain=0.0):
     """Brightest sky (highest Bortle) under which the item could still be seen.
 
+    `gain` is the extra reach of the optics used (0 for the naked eye).
     None  -> not visible even under Bortle 1 per the model (e.g. logged in daylight)
     9     -> visible under any sky (uninformative)
     """
     best = None
     for b in range(1, 10):
-        lim = limiting_magnitude(b, sun_alt, moon_alt, illum)
+        lim = limiting_magnitude(b, sun_alt, moon_alt, illum) + gain
         n_ok = sum(1 for mag, alt, pen in components
                    if alt > 0 and mag + k_ext(b) * (airmass(alt) - 1) + pen <= lim)
         if n_ok >= required:
@@ -209,6 +229,8 @@ def session_stats(sess):
             "logged_available": len(got), "available": len(avail[k]),
             "pct": round(100.0 * len(got) / len(avail[k]), 1) if avail[k] else None,
             "missed": missed[:12], "missed_more": max(0, len(missed) - 12),
+            # full id sets, so several nights can be combined into distinct-object totals
+            "avail_names": {r: names.get((k, r), r) for r in avail[k]}, "logged_ids": sorted(logged[k]),
         })
 
     # ---- per-item light-pollution evidence
@@ -229,10 +251,11 @@ def session_stats(sess):
             continue
         comps, required, ra, dec = comp
         positions.append({"kind": it["kind"], "name": it.get("name"), "ra": round(ra, 2), "dec": round(dec, 2)})
+        gain = optics_gain(it)
         if required == 0:
             bmax = 9
         else:
-            bmax = max_bortle_for(comps, required, sun_alt, moon_alt, illum)
+            bmax = max_bortle_for(comps, required, sun_alt, moon_alt, illum, gain)
         beyond = bmax is None and required > 0 and any(alt > 0 for _, alt, _ in comps)
         if beyond:  # fainter than the model allows even at Bortle 1 -> strongest evidence of a dark sky
             bmax = 1
@@ -241,8 +264,8 @@ def session_stats(sess):
         cat_mag = (up_mags[min(required, len(up_mags)) - 1] if up_mags and required else
                    (-12.7 if it.get("ref") == "moon" else None))
         alt_obj = max((a for _, a, _ in comps), default=None)
-        # per-Bortle thresholds at that moment, and whether this object passes each one
-        limits = [round(limiting_magnitude(b, sun_alt, moon_alt, illum), 2) for b in range(1, 10)]
+        # per-Bortle thresholds at that moment *with the optics used*, and whether this object passes each one
+        limits = [round(limiting_magnitude(b, sun_alt, moon_alt, illum) + gain, 2) for b in range(1, 10)]
         ok = [required == 0 or sum(1 for m, a, p in comps
                                    if a > 0 and m + k_ext(b) * (airmass(a) - 1) + p <= limits[b - 1]) >= required
               for b in range(1, 10)]
@@ -253,6 +276,7 @@ def session_stats(sess):
             "mag": round(cat_mag, 2) if cat_mag is not None else None, "eff_mag": faintest_needed(comps, required, set_bortle),
             "alt": round(alt_obj, 1) if alt_obj is not None and it["kind"] != "constellation" else None,
             "limits": limits, "ok": ok,
+            "optics": it.get("optics") or "naked-eye", "aperture_mm": it.get("aperture_mm"), "gain": round(gain, 2),
             "moon_up": moon_alt > 0, "twilight": sun_alt > -18,
         })
 
@@ -279,7 +303,9 @@ def session_stats(sess):
         ref = min(info, key=lambda e: (e["max_bortle"], -(e["needed_mag"] or 0))) if info else ev[0]
         row["limits"] = ref["limits"]
         row["ok"] = ref["ok"] if info else [True] * 9
-        row["items"] = [{k: e[k] for k in ("name", "kind", "time", "mag", "eff_mag", "alt", "max_bortle", "beyond_model")}
+        row["strip_optics"], row["strip_aperture"], row["strip_gain"] = ref["optics"], ref["aperture_mm"], ref["gain"]
+        row["items"] = [{k: e[k] for k in ("name", "kind", "time", "mag", "eff_mag", "alt", "max_bortle", "beyond_model",
+                                           "optics", "aperture_mm", "gain")}
                         for e in sorted(ev, key=lambda e: ((int(e["time"][:2]) - 12) % 24, e["time"]))]
         row["uninformative"] = [e["name"] for e in ev if e["max_bortle"] == 9]
         row["inconsistent"] = [e["name"] for e in impossible]  # e.g. below the horizon at the logged time
@@ -312,4 +338,104 @@ def session_stats(sess):
         "positions": positions,
         "evidence": evidence,
         "light_pollution": {"by_hour": by_hour, "overall": overall},
+    }
+
+
+# ------------------------------------------------- several nights combined
+_cache = {}
+
+
+def _cached_session_stats(sess):
+    """session_stats is the slow part (sky samples every 15 min); reuse results for unchanged nights."""
+    key = json.dumps({k: sess.get(k) for k in ("id", "date", "lat", "lon", "tz", "bortle", "start", "end")} |
+                     {"items": [(i.get("id"), i.get("kind"), str(i.get("ref")), i.get("time"), i.get("utc"),
+                                 i.get("optics"), i.get("aperture_mm")) for i in sess.get("items", [])]},
+                     sort_keys=True, default=str)
+    if key not in _cache:
+        if len(_cache) > 256:
+            _cache.clear()
+        _cache[key] = session_stats(sess)
+    return _cache[key]
+
+
+def multi_session_stats(sessions):
+    """Statistics for any set of observations, possibly spread over many nights and places.
+
+    Each night is analysed on its own (its own sky, window and light pollution), then:
+    categories count *distinct* objects, sky coverage is the union of what rose on any
+    night, and light pollution is reported night by night.
+    """
+    per = []
+    for s in sessions:
+        if s.get("items"):
+            st = _cached_session_stats(s)
+            if not st.get("empty"):
+                per.append((s, st))
+    if not per:
+        return {"empty": True}
+
+    # categories: distinct objects across nights
+    kinds = ("planet", "dso", "constellation", "star")
+    cats = []
+    for k in kinds:
+        avail, logged, label = {}, set(), None
+        for _, st in per:
+            c = next(c for c in st["categories"] if c["kind"] == k)
+            label = c["label"]
+            avail.update(c["avail_names"])
+            logged.update(c["logged_ids"])
+        got = logged & set(avail)
+        missed = sorted(avail[r] for r in set(avail) - logged)
+        cats.append({"kind": k, "label": label, "logged_total": len(logged), "logged_available": len(got),
+                     "available": len(avail), "pct": round(100.0 * len(got) / len(avail), 1) if avail else None,
+                     "missed": missed[:12], "missed_more": max(0, len(missed) - 12)})
+
+    # sky coverage: union over nights (same point grid for every night)
+    pts = [list(p) for p in per[0][1]["coverage"]["points"]]
+    for _, st in per[1:]:
+        for i, p in enumerate(st["coverage"]["points"]):
+            pts[i][2] = max(pts[i][2], p[2])
+    lats = sorted({round(float(s["lat"]), 3) for s, _ in per})
+    def ever_rises(dec):
+        return any((dec > -(90 - lat)) if lat >= 0 else (dec < 90 + lat) for lat in lats)
+    n = len(pts)
+    coverage = {"pct_up": round(100.0 * sum(1 for p in pts if p[2] >= 1) / n, 1),
+                "pct_up20": round(100.0 * sum(1 for p in pts if p[2] == 2) / n, 1),
+                "max_possible": round(100.0 * sum(1 for p in pts if ever_rises(p[1])) / n, 1),
+                "points": pts}
+
+    nights = []
+    for s, st in per:
+        nights.append({"session_id": s.get("id"), "date": s.get("date"), "place": s.get("place"),
+                       "set_bortle": int(s.get("bortle", 5)), "window": st["window"],
+                       "by_hour": st["light_pollution"]["by_hour"], "overall": st["light_pollution"]["overall"],
+                       "n_items": len(s["items"])})
+    nights.sort(key=lambda x: x["date"] or "", reverse=True)
+    est = [x["overall"]["bortle"] for x in nights if x["overall"]["bortle"]]
+    counts = {k: sum(1 for s, _ in per for i in s["items"] if i.get("kind") == k) for k in kinds}
+    distinct = sum(c["logged_total"] for c in cats)
+    positions, seen = [], set()
+    for _, st in per:
+        for p in st["positions"]:
+            key = (p["kind"], p["name"])
+            if key not in seen:
+                seen.add(key); positions.append(p)
+    return {
+        "empty": False,
+        "n_nights": len(nights),
+        "single": len(nights) == 1,
+        "window": nights[0]["window"] if len(nights) == 1 else
+                  {"minutes": sum(x["window"]["minutes"] for x in nights), "nights": len(nights)},
+        "coverage": coverage,
+        "categories": cats,
+        "visible_logged": {"logged": sum(c["logged_available"] for c in cats),
+                           "available": sum(c["available"] for c in cats),
+                           "pct": round(100.0 * sum(c["logged_available"] for c in cats)
+                                        / max(1, sum(c["available"] for c in cats)), 1)},
+        "counts": counts, "distinct": distinct, "total": sum(counts.values()),
+        "positions": positions,
+        "light_pollution": {"nights": nights,
+                            "overall": {"bortle": min(est) if est else None,
+                                        "worst_hour_bortle": max(est) if est else None,
+                                        "set_bortle": nights[0]["set_bortle"] if len(nights) == 1 else None}},
     }
