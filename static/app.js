@@ -295,7 +295,8 @@ function addItem(kind, ref) {
   }
   const { id, ...fields } = it;
   patchItem(it, fields, s, 0);   // save right away
-  toast(`Logged ${it.name}${it.optics !== "naked-eye" ? " · " + opticsLabel(it.optics, it.aperture_mm) : ""} ✦`);
+  toast(`Logged ${it.name}${it.optics !== "naked-eye" ? " · " + opticsLabel(it.optics, it.aperture_mm) : ""} ✦`,
+    { label: "Edit", fn: () => showInLog(it.id) });
   afterLogChange();
 }
 async function removeItem(it) {
@@ -814,7 +815,20 @@ function openPopover(hit, at) {
     acts.push(btn("star", d.s.hip, "this star"));
     if (d.con) acts.push(btn("constellation", d.con.id, esc(d.con.name)));
   } else acts.push(btn("constellation", d.con.id, "this constellation"));
-  popover.innerHTML = `<button class="x" aria-label="Close">✕</button><h4>${esc(d.title)}</h4><div class="meta">${d.meta.map(esc).join("<br>")}</div><div class="acts">${acts.join("")}</div>`;
+  // tonight's entries for these objects, editable right here (no need to hunt for them in the Log)
+  const refs = acts.map(a => a.match(/data-log="([^"]+)"/)[1]);
+  const mine = (state.session?.items || []).filter(i => refs.includes(`${i.kind}:${i.ref}`));
+  const editors = mine.map(i => {
+    const o = i.optics || "naked-eye";
+    return `<div class="pe" data-id="${esc(i.id)}">
+      <div class="pe-h"><b>${esc(i.name)}</b><span class="muted small">logged ${esc(i.time || "")}</span><button class="pe-log" title="Show in the Log">Log ›</button></div>
+      <div class="pe-row"><select class="opt">${Object.entries(OPTICS).map(([k, v]) => `<option value="${k}"${k === o ? " selected" : ""}>${v}</option>`).join("")}</select>
+        <input class="ap" type="number" min="5" max="2000" placeholder="mm" value="${i.aperture_mm ?? ""}"${o === "naked-eye" ? " hidden" : ""}></div>
+      <input class="note" placeholder="Add a note" value="${esc(i.notes || "")}">
+    </div>`;
+  }).join("");
+  popover.innerHTML = `<button class="x" aria-label="Close">✕</button><h4>${esc(d.title)}</h4><div class="meta">${d.meta.map(esc).join("<br>")}</div><div class="acts">${acts.join("")}</div>`
+    + (editors ? `<div class="pop-entries">${editors}</div>` : "");
   const [x, y] = popover.at, wrap = $("#skyWrap").getBoundingClientRect();
   popover.classList.add("on");
   const pw = popover.offsetWidth, ph = popover.offsetHeight;
@@ -823,8 +837,28 @@ function openPopover(hit, at) {
   state.selected = hit; draw();
 }
 function closePopover() { popover.classList.remove("on"); popover.cur = null; state.selected = null; draw(); }
+function popEntry(el) { return state.session?.items.find(i => i.id === el.closest(".pe")?.dataset.id); }
+function editTonight(it, fields) {
+  Object.assign(it, fields);
+  patchItem(it, fields, state.session);
+  requestLogList(); requestStats(); renderChecklist();
+}
+popover.addEventListener("input", e => {
+  const it = popEntry(e.target); if (!it) return;
+  if (e.target.classList.contains("note")) editTonight(it, { notes: e.target.value });
+  if (e.target.classList.contains("ap")) editTonight(it, { aperture_mm: +e.target.value || null });
+});
+popover.addEventListener("change", e => {
+  if (!e.target.classList.contains("opt")) return;
+  const it = popEntry(e.target); if (!it) return;
+  const optics = e.target.value;
+  editTonight(it, { optics, aperture_mm: optics === "naked-eye" ? null : (it.aperture_mm || +state.optics[optics] || null) });
+  renderVisible(); draw(); openPopover(popover.cur);
+});
+popover.addEventListener("keydown", e => { if (e.key === "Enter" && e.target.classList.contains("note")) e.target.blur(); });
 popover.addEventListener("click", e => {
   if (e.target.closest(".x")) return closePopover();
+  if (e.target.closest(".pe-log")) { const it = popEntry(e.target); if (it) showInLog(it.id); return; }
   const b = e.target.closest("[data-log]"); if (!b) return;
   const [kind, ref] = b.dataset.log.split(":");
   toggleLog(kind, kind === "star" ? +ref : ref);
@@ -956,7 +990,7 @@ $("#filterSeg").addEventListener("click", e => {
 const LOG_GROUPS = [["planet", "Planets & Moon"], ["dso", "Deep-sky objects"], ["constellation", "Constellations"], ["star", "Stars"]];
 const DBF0 = { q: "", session: "", kind: "", optics: "", con: "", place: "", date_from: "", date_to: "", status: "active", sort: "date", dir: "desc" };
 const db = { f: { ...DBF0 }, offset: 0, limit: 100, sel: new Set(), data: null, changed: false, patchT: new Map() };
-const logList = { limit: 100, data: null, t: null };
+const logList = { limit: 100, data: null, t: null, focus: null };
 function filterParams(extra = {}) {
   const q = new URLSearchParams({ ...db.f, ...extra });
   for (const [k, v] of [...q]) if (v === "") q.delete(k);
@@ -1063,6 +1097,30 @@ function renderLogList() {
   } else html = d.rows.map(one).join("");
   if (d.rows.length < d.total) html += `<button class="btn ghost sm load-more" data-more="1">Show ${Math.min(100, d.total - d.rows.length)} more (${d.total - d.rows.length} left)</button>`;
   $("#logList").innerHTML = html;
+  if (logList.focus) {                     // jump to an entry (e.g. "Edit" right after logging it)
+    const el = $(`#logList .log-item[data-id="${CSS.escape(logList.focus)}"]`);
+    if (el) {
+      el.scrollIntoView({ block: "center", behavior: "smooth" });
+      el.classList.add("flash"); setTimeout(() => el.classList.remove("flash"), 2200);
+      el.querySelector(".note")?.focus({ preventScroll: true });
+      logList.focus = null;
+    }
+  }
+}
+async function showInLog(id) {
+  // open the Log on this entry; loosen the filters first if they would hide it
+  await flush();
+  const s = state.session, it = s?.items.find(i => i.id === id), f = db.f;
+  const hidden = !it || (f.session && f.session !== s.id) || (f.kind && f.kind !== it.kind)
+    || (f.optics && f.optics !== (it.optics || "naked-eye")) || f.q || f.con || f.place || f.date_from || f.date_to
+    || f.status !== "active" || f.sort !== "date";
+  if (hidden) { Object.assign(db.f, { ...DBF0 }); syncFilterControls(); requestStats(); }
+  $$(".tab").find(t => t.dataset.tab === "log").click();
+  logList.focus = id;
+  await loadLogList();
+  if (logList.focus && logList.data && logList.data.rows.length < logList.data.total) {   // beyond the first page
+    logList.limit = logList.data.total; await loadLogList();
+  }
 }
 // keep this sorted the server's way: within a night, by type then time
 function renderLog() {
