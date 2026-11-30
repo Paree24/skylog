@@ -20,6 +20,7 @@
       </div>
     </div>
     <div class="chips" id="chips"></div>
+    <button class="btn sm db-btn" id="mapsBtn" title="Printable monthly sky maps for a whole year (PDF)"><svg viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6z"/><path d="M15 3v4h4"/><circle cx="12" cy="14" r="3.2"/></svg>Sky maps PDF</button>
     <div class="offline-pill" title="Everything runs locally"><span class="dot"></span>Offline</div>
   </header>
 
@@ -99,6 +100,13 @@
   <main class="sky-wrap" id="skyWrap">
     <canvas id="sky"></canvas>
     <div class="sky-overlay top-left" id="skyInfo"></div>
+    <div class="sky-overlay top-right optics-bar" title="What you're observing with — new log entries use this">
+      <span class="ob-label">Logging with</span>
+      <div class="seg sm" id="opticsSeg">
+        <button data-o="naked-eye">Eye</button><button data-o="binoculars">Binoculars</button><button data-o="telescope">Telescope</button>
+      </div>
+      <label class="ap-wrap" id="apWrap"><input id="opticsAp" type="number" min="5" max="2000" step="1" title="Aperture (objective diameter) in mm"><span>mm</span></label>
+    </div>
     <div class="sky-overlay bottom-left legend">
       <span><i class="lg-dot vis"></i>Visible</span>
       <span><i class="lg-dot faint"></i>Below limit</span>
@@ -137,32 +145,66 @@
     </div>
 
     <div class="tab-body" id="tab-log">
-      <div class="session-head">
-        <div>
-          <div class="session-title" id="sessTitle">—</div>
-          <div class="muted small" id="sessSub"></div>
+      <!-- one log = the whole database; these filters also drive Stats and the expanded table -->
+      <div class="log-filters" id="logFilters">
+        <div class="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg><input id="lfQ" placeholder="Search name, catalogue no. or notes"></div>
+        <div class="lf-row">
+          <select data-f="session" title="Night"><option value="">All nights</option></select>
+          <select data-f="optics" title="Seen with"><option value="">Any optics</option><option value="naked-eye">Naked eye</option><option value="binoculars">Binoculars</option><option value="telescope">Telescope</option></select>
+          <select data-f="kind" title="Type"><option value="">All types</option><option value="planet">Planets &amp; Moon</option><option value="dso">Deep-sky</option><option value="constellation">Constellations</option><option value="star">Stars</option></select>
         </div>
-        <span class="save-state" id="saveState"></span>
+        <div class="lf-more" id="lfMoreBox" hidden>
+          <div class="lf-row">
+            <select data-f="place" title="Place"><option value="">All places</option></select>
+            <select data-f="con" title="Constellation"><option value="">All constellations</option></select>
+          </div>
+          <div class="lf-row">
+            <label class="db-date">From <input type="date" data-f="date_from"></label>
+            <label class="db-date">To <input type="date" data-f="date_to"></label>
+          </div>
+          <div class="lf-row">
+            <select data-f="status" title="Status"><option value="active">Active</option><option value="removed">Removed (restorable)</option><option value="all">Active + removed</option></select>
+            <select id="lfSort" title="Sort"><option value="date:desc">Newest night first</option><option value="date:asc">Oldest night first</option><option value="time:asc">By time of night</option><option value="name:asc">Name A–Z</option><option value="mag:asc">Brightest first</option><option value="kind:asc">By type</option><option value="con:asc">By constellation</option><option value="optics:asc">By optics</option><option value="place:asc">By place</option></select>
+          </div>
+        </div>
+        <div class="lf-summary">
+          <span id="lfSummary" class="muted small"></span>
+          <span class="lf-btns">
+            <button class="btn ghost sm" id="lfMore">More filters</button>
+            <button class="btn ghost sm" id="lfReset" title="Clear all filters">Reset</button>
+            <button class="btn ghost sm" id="lfExpand" title="Open the log as a full-width table">⤢ Table</button>
+          </span>
+        </div>
       </div>
-      <div class="ratings">
-        <div><span class="muted small">Seeing</span><div class="stars-rate" data-key="seeing"></div></div>
-        <div><span class="muted small">Transparency</span><div class="stars-rate" data-key="transparency"></div></div>
-      </div>
-      <div class="window-row">
-        <span class="muted small">Observed</span>
-        <input type="time" id="winStart" title="Start of observing (blank = first logged item)">
-        <span class="muted small">to</span>
-        <input type="time" id="winEnd" title="End of observing (blank = last logged item)">
-        <button class="btn ghost sm" id="winClear" title="Use first/last logged times">Auto</button>
-      </div>
-      <textarea id="sessNotes" placeholder="Session notes — conditions, equipment, highlights…"></textarea>
+
+      <details class="night-card" id="nightCard">
+        <summary>
+          <span><span class="session-title" id="sessTitle">—</span><span class="muted small" id="sessSub"></span></span>
+          <span class="save-state" id="saveState"></span>
+        </summary>
+        <div class="ratings">
+          <div><span class="muted small">Seeing</span><div class="stars-rate" data-key="seeing"></div></div>
+          <div><span class="muted small">Transparency</span><div class="stars-rate" data-key="transparency"></div></div>
+        </div>
+        <div class="window-row">
+          <span class="muted small">Observed</span>
+          <input type="time" id="winStart" title="Start of observing (blank = first logged item)">
+          <span class="muted small">to</span>
+          <input type="time" id="winEnd" title="End of observing (blank = last logged item)">
+          <button class="btn ghost sm" id="winClear" title="Use first/last logged times">Auto</button>
+        </div>
+        <textarea id="sessNotes" placeholder="Notes for this night — conditions, equipment, highlights…"></textarea>
+      </details>
+
       <div class="list" id="logList"></div>
       <div class="log-actions">
-        <button class="btn primary" id="saveBtn"><svg viewBox="0 0 24 24"><path d="M5 3h11l5 5v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M7 3v6h8V3M7 21v-7h10v7"/></svg>Save to file</button>
+        <button class="btn primary" id="saveBtn"><svg viewBox="0 0 24 24"><path d="M5 3h11l5 5v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M7 3v6h8V3M7 21v-7h10v7"/></svg>Save now</button>
         <div class="export">
           <button class="btn ghost" id="exportBtn">Export ▾</button>
           <div class="menu" id="exportMenu">
-            <button data-fmt="json">JSON</button><button data-fmt="csv">CSV</button><button data-fmt="md">Markdown</button><button data-fmt="png">Sky image (JPG)</button>
+            <button data-fmt="filtered">Filtered log (CSV)</button>
+            <button data-fmt="json">This night (JSON)</button><button data-fmt="csv">This night (CSV)</button><button data-fmt="md">This night (Markdown)</button>
+            <button data-fmt="png">Sky image (JPG)</button>
           </div>
         </div>
       </div>
@@ -187,6 +229,91 @@
     </div>
   </aside>
 </div>
+<section class="modal" id="mapsDlg" hidden>
+  <div class="modal-card" role="dialog" aria-labelledby="mapsTitle">
+    <div class="db-top">
+      <div>
+        <div class="db-title" id="mapsTitle">Printable sky maps</div>
+        <div class="muted small">For each month: a planning page (sunset, moonlight and what to look for with your eyes, binoculars and a telescope) and a big sky map for each of your three times, with the targets marked.</div>
+      </div>
+      <button class="icon-btn" id="mapsClose" title="Close (Esc)">✕</button>
+    </div>
+    <div class="maps-where" id="mapsWhere"></div>
+    <div class="maps-grid">
+      <label class="field"><span>Year</span><input id="mapsYear" type="number" min="1900" max="2100"></label>
+      <label class="field"><span>Months</span><select id="mapsMonths"><option value="all">Whole year (12 months)</option></select></label>
+      <div class="field wide"><span>Map hours (local time)</span>
+        <div class="maps-hours"><select data-h="0"></select><select data-h="1"></select><select data-h="2"></select></div>
+      </div>
+      <div class="field wide"><span>Light pollution for target selection</span>
+        <div class="maps-bortle"><input id="mapsBortle" type="range" min="1" max="9" step="1" class="range"><b id="mapsBortleVal"></b></div>
+      </div>
+      <label class="field"><span>Binoculars aperture (mm)</span><input id="mapsBino" type="number" min="10" max="200"></label>
+      <label class="field"><span>Telescope aperture (mm)</span><input id="mapsScope" type="number" min="30" max="2000"></label>
+      <div class="field wide"><span>Mark on the maps</span>
+        <div class="maps-marks">
+          <label><input type="checkbox" data-mark="naked-eye"> <i class="mk eye"></i>Naked-eye targets</label>
+          <label><input type="checkbox" data-mark="binoculars"> <i class="mk bino"></i>Binocular targets</label>
+          <label><input type="checkbox" data-mark="telescope"> <i class="mk scope"></i>Telescope targets</label>
+        </div>
+      </div>
+      <label class="field"><span>Paper</span><select id="mapsPaper"><option value="a4">A4 landscape</option><option value="letter">US Letter landscape</option></select></label>
+    </div>
+    <div class="maps-foot">
+      <span class="muted small" id="mapsStatus">A whole year is 49 pages. Objects already in your log get a green tick.</span>
+      <button class="btn primary" id="mapsGo">Download PDF</button>
+    </div>
+  </div>
+</section>
+<section class="dbview" id="dbView" hidden>
+  <div class="db-top">
+    <div>
+      <div class="db-title">Observation log</div>
+      <div class="muted small" id="dbSummary"></div>
+    </div>
+    <div class="db-top-actions">
+      <button class="btn ghost sm" id="dbExport" title="Download everything that matches the current filters">Export CSV</button>
+      <button class="icon-btn" id="dbClose" title="Close (Esc)">✕</button>
+    </div>
+  </div>
+  <div class="db-filters">
+    <div class="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg><input id="dbQ" placeholder="Search name, catalogue no. or notes"></div>
+    <select data-f="session" title="Night"><option value="">All nights</option></select>
+    <select id="dbKind" data-f="kind"><option value="">All types</option><option value="planet">Planets &amp; Moon</option><option value="dso">Deep-sky</option><option value="constellation">Constellations</option><option value="star">Stars</option></select>
+    <select id="dbOptics" data-f="optics"><option value="">Any optics</option><option value="naked-eye">Naked eye</option><option value="binoculars">Binoculars</option><option value="telescope">Telescope</option></select>
+    <select id="dbCon" data-f="con"><option value="">All constellations</option></select>
+    <select id="dbPlace" data-f="place"><option value="">All places</option></select>
+    <label class="db-date">From <input type="date" id="dbFrom" data-f="date_from"></label>
+    <label class="db-date">To <input type="date" id="dbTo" data-f="date_to"></label>
+    <select id="dbStatus" data-f="status"><option value="active">Active</option><option value="removed">Removed</option><option value="all">Active + removed</option></select>
+    <button class="btn ghost sm" id="dbReset">Reset</button>
+  </div>
+  <div class="db-kinds" id="dbKinds"></div>
+  <div class="db-bulk" id="dbBulk" hidden>
+    <b id="dbSel">0</b>&nbsp;selected
+    <span class="sep"></span>
+    Seen with
+    <select id="dbBulkOptics"><option value="naked-eye">Naked eye</option><option value="binoculars">Binoculars</option><option value="telescope">Telescope</option></select>
+    <input id="dbBulkAp" type="number" min="5" max="2000" placeholder="mm" title="Aperture in mm">
+    <button class="btn ghost sm" id="dbBulkApply">Apply</button>
+    <span class="sep"></span>
+    <button class="btn ghost sm" id="dbBulkRemove">Remove</button>
+    <button class="btn ghost sm" id="dbBulkRestore">Restore</button>
+    <button class="btn ghost sm" id="dbBulkClear">Clear selection</button>
+  </div>
+  <div class="db-table-wrap">
+    <table class="db-table">
+      <thead><tr>
+        <th class="ck"><input type="checkbox" id="dbAll" title="Select all on this page"></th>
+        <th data-sort="date">Night</th><th data-sort="time">Time</th><th data-sort="name">Object</th><th data-sort="kind">Type</th>
+        <th data-sort="con">Constellation</th><th data-sort="mag" class="num">Mag</th><th data-sort="optics">Seen with</th>
+        <th data-sort="place">Place</th><th>Notes</th><th></th>
+      </tr></thead>
+      <tbody id="dbRows"></tbody>
+    </table>
+  </div>
+  <div class="db-pager" id="dbPager"></div>
+</section>
 <div class="toast" id="toast"></div>
 <script src="cities.js"></script>
 <script src="app.js"></script>
