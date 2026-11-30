@@ -28,7 +28,7 @@ TYPE_SHORT = {"oc": "Open cluster", "gc": "Globular", "s": "Galaxy", "e": "Galax
               "sd": "Galaxy", "sfr": "Nebula", "en": "Nebula", "rn": "Nebula", "pn": "Planetary neb.",
               "snr": "SN remnant", "pos": "Star cloud"}
 MIN_ALT = 15.0          # "well placed": high enough to see through less air
-GLOW_ALT = 30.0         # below this elevation horizon glow (city lights, haze) hides faint objects
+GLOW_ALT = 20.0         # below this elevation horizon glow (city lights, haze) hides faint objects
 PLANET_MIN_ALT = 8.0    # planets are bright enough to catch low
 STAR_TARGET_MAG = 1.6   # first-magnitude stars are naked-eye targets
 DARK_SUN_ALT = -18.0
@@ -411,7 +411,7 @@ def draw_map(pg, cx, cy, R, mp, targets, hour_idx, o):
     sc = R / 120.0
     ds, ms, fs = sc ** 0.6, sc ** 0.55, sc ** 0.3     # dots, markers and text grow more slowly than the map
     pg.circle(cx, cy, R, fill="#f5f7fb")
-    # the band from the horizon up to 30° elevation, where horizon glow hides faint objects, is shaded
+    # the band from the horizon up to GLOW_ALT elevation, where horizon glow hides faint objects, is shaded
     r30 = R * math.tan((90 - GLOW_ALT) * D2R / 2)
     pg.annulus(cx, cy, r30, R, "#e4e7ee")
     pg.save()
@@ -438,7 +438,7 @@ def draw_map(pg, cx, cy, R, mp, targets, hour_idx, o):
         pg.polyline(r, "#e3a857", 0.5 * sc ** 0.5, dash=(3, 2))
     # stars (one path per brightness band keeps the file small)
     dots = [(proj(a, z), mag, name, hip) for a, z, mag, name, hip in mp["stars"] if a > -1]
-    # the 30° elevation circle itself
+    # the GLOW_ALT elevation circle itself
     pg.ops.append("1 J")
     pg.circle(cx, cy, r30, stroke="#7b8496", width=0.9 * sc ** 0.4, dash=(0.01, 2.8 * sc ** 0.4))
     pg.ops.append("0 J")
@@ -446,7 +446,7 @@ def draw_map(pg, cx, cy, R, mp, targets, hour_idx, o):
     pg.restore()
 
     placer = Placer(cx, cy, R)
-    # label the band (between the 30° circle and the horizon) at the four diagonals
+    # label the band (between the GLOW_ALT circle and the horizon) at the four diagonals
     fs30 = 5.4 * fs
     lab_txt = f"{GLOW_ALT:.0f}° ELEVATION"
     mid = (r30 + R) / 2
