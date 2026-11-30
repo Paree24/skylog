@@ -510,6 +510,19 @@ input[type=text], input:not([type]), input[type=number], input[type=date], texta
 .log-item.is-removed { opacity: .55; }
 .log-item.is-removed:hover { opacity: .9; }
 .load-more { align-self: center; margin: 10px 0 4px; }
+/* edit an entry right where you logged it */
+.pop-entries { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 10px; }
+.pe { display: flex; flex-direction: column; gap: 6px; }
+.pe-h { display: flex; align-items: baseline; gap: 6px; font-size: 13px; }
+.pe-h b { font-weight: 600; }
+.pe-log { margin-left: auto; background: none; border: none; color: var(--accent); cursor: pointer; font-size: 12px; padding: 0; }
+.pe-row { display: flex; gap: 6px; }
+.pe-row select { flex: 1; }
+.pe-row .ap { width: 70px; }
+.pe select, .pe input { font-size: 12.5px; padding: 6px 8px; background: rgba(0,0,0,.28); border: 1px solid var(--line2); border-radius: 8px; color: var(--text); font-family: inherit; }
+.pe .note { width: 100%; }
+.popover { max-width: 300px; }
+.log-item.flash { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(245,200,106,.35); transition: box-shadow .4s, border-color .4s; }
 .stats-for { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--muted); padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; }
 .stats-for b { color: var(--text); font-weight: 700; flex: 1; }
 .lp-night { font-size: 12.5px; padding: 10px 2px 4px; border-top: 1px solid var(--line); margin-top: 6px; }

@@ -251,7 +251,10 @@ class Store:
 
     # ------------------------------------------------------- browse / bulk
     SORTS = {
-        "date": "s.date {d}, o.utc {d}", "time": "((CAST(substr(o.time,1,2) AS INTEGER)+12)%24)*60+CAST(substr(o.time,4,2) AS INTEGER) {d}, s.date {d}",
+        # by night, then grouped by type (as the Log shows them), newest entry first within each group
+        "date": "s.date {d}, CASE o.kind WHEN 'planet' THEN 0 WHEN 'dso' THEN 1 WHEN 'constellation' THEN 2 ELSE 3 END, "
+                "o.created DESC, o.rowid DESC",
+        "time": "((CAST(substr(o.time,1,2) AS INTEGER)+12)%24)*60+CAST(substr(o.time,4,2) AS INTEGER) {d}, s.date {d}",
         "name": "o.name COLLATE NOCASE {d}", "kind": "o.kind {d}, o.name COLLATE NOCASE", "mag": "o.mag IS NULL, o.mag {d}",
         "optics": "o.optics {d}, o.aperture_mm {d}", "place": "s.place COLLATE NOCASE {d}, s.date DESC",
         "con": "COALESCE(NULLIF(o.con,''), CASE WHEN o.kind='constellation' THEN o.ref END) {d}", "created": "o.created {d}",
