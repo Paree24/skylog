@@ -558,7 +558,9 @@ function draw() {
   }
 
   // ---- stars
-  const lim = sky.limit_mag;
+  // stars are sized and brightened against what the optics you're using reach (catalogue goes to ~6.5),
+  // so with binoculars or a telescope the stars they show are drawn clearly, not as faint specks
+  const lim = Math.max(sky.limit_mag, Math.min(sky.optics_limit ?? sky.limit_mag, 6.5));
   if (L.stars.on || L.faint.on) {
     for (const s of sky.stars) {
       if (s.alt < 0) continue;
