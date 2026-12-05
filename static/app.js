@@ -1293,7 +1293,7 @@ function renderStats(st, head = "") {
     <div class="st-card wide"><div class="k">Visible objects you logged${many ? " · distinct, across these nights" : ""}</div>
       <div class="v">${vl.pct.toFixed(0)}%<small> · ${vl.logged} of ${vl.available}</small></div>
       <div class="bar"><i style="width:${vl.pct}%;background:var(--good)"></i></div>
-      <div class="sub">Naked-eye planets, deep-sky objects, constellations and bright stars (mag ≤ 2) that were up during ${many ? `your observing hours on ${st.n_nights} nights` : `${w.start} → ${w.end}${w.from_log ? " (from your log)" : ""}`}${st.distinct > vl.logged ? ` · +${st.distinct - vl.logged} other logged objects not counted here` : ""}</div></div>
+      <div class="sub">Naked-eye planets, deep-sky objects, constellations and bright stars (mag ≤ 2) that were at least 20° up (planets 10°) at some point while it was dark ${many ? `on these ${st.n_nights} nights` : "that night"}${st.distinct > vl.logged ? ` · +${st.distinct - vl.logged} other logged objects not counted here` : ""}</div></div>
     <div class="st-card"><div class="k">${many ? "Observing time" : "Observing window"}</div><div class="v">${fmtMin(w.minutes)}</div>
       <div class="sub">${many ? `over ${st.n_nights} nights` : `${w.start} → ${w.end}${w.from_log ? " · from your log" : ""}`}</div></div>
     <div class="st-card"><div class="k">Sky coverage</div><div class="v">${cov.pct_up.toFixed(0)}%<small> of the sky rose</small></div>
@@ -1306,7 +1306,7 @@ function renderStats(st, head = "") {
   const cats = st.categories.map(c => `<div class="cat">
       <div class="row"><span class="nm">${esc(c.label)}</span><span class="num"><b>${c.logged_available}</b> / ${c.available} seen${c.pct != null ? ` · ${c.pct.toFixed(0)}%` : ""}</span></div>
       <div class="bar"><i style="width:${c.pct || 0}%;background:${CAT_COLORS[c.kind]}"></i></div>
-      ${c.missed.length ? `<div class="miss">${many ? "Never logged" : "Missed"}: ${c.missed.map(esc).join(", ")}${c.missed_more ? ` +${c.missed_more} more` : ""}</div>` : c.available ? `<div class="miss">Got them all ✦</div>` : `<div class="miss">None were naked-eye visible during your window.</div>`}
+      ${c.missed.length ? `<div class="miss">${many ? "Never logged" : "Missed"}: ${c.missed.map(esc).join(", ")}${c.missed_more ? ` +${c.missed_more} more` : ""}</div>` : c.available ? `<div class="miss">Got them all ✦</div>` : `<div class="miss">None were well placed and naked-eye visible that night.</div>`}
       ${c.logged_total > c.logged_available ? `<div class="miss">+${c.logged_total - c.logged_available} logged beyond these</div>` : ""}
     </div>`).join("");
   const nightsHtml = lp.nights.map(n => {
@@ -1321,7 +1321,7 @@ function renderStats(st, head = "") {
       + sum + chk + `<div class="lp-table">${n.by_hour.map(h => hourRow(h, n.set_bortle)).join("")}</div>`;
   }).join("");
   el.innerHTML = `${head}${cards}
-    <div class="st-h">By category · naked-eye objects up during your ${many ? "observing hours" : "window"}</div>${cats}
+    <div class="st-h">By category · naked-eye objects well placed during the night${many ? "s" : ""}</div>${cats}
     <div class="st-h">Sky coverage${many ? " · every night combined" : ""}</div>
     <canvas class="cov-map" id="covMap"></canvas>
     <div class="cov-legend"><span><i style="background:#2c3a6e"></i>Rose above 20°</span><span><i style="background:#18203c"></i>Above horizon (low)</span><span><i style="background:#0b0b0b;border:1px solid #222"></i>Never up</span><span><i style="background:#f5c86a;border-radius:50%"></i>Logged</span></div>
