@@ -1,5 +1,6 @@
-"""Build the compact offline catalog (data/catalog.json) from the raw
-d3-celestial data files in data/raw/ (BSD-3, github.com/ofrohn/d3-celestial).
+"""Build the compact offline catalog (data/catalog.json) from the raw data in data/raw/:
+stars, names, constellations and deep-sky objects from d3-celestial (BSD-3, github.com/ofrohn/d3-celestial);
+constellation figures from data/raw/constellation-figures.json (CC BY-SA 4.0, see its licence file).
 
 Run once:  python tools/build_catalog.py
 """
@@ -26,7 +27,7 @@ BRIGHT_NAMES = {
     "Cr 140": "Collinder 140", "Cr 399": "Coathanger", "IC 2602": "Southern Pleiades",
     "PGC 17223": "Large Magellanic Cloud", "C 41": "Hyades", "Cr 39": "Alpha Persei Cluster",
     "Cr 256": "Coma Star Cluster", "NGC 104": "47 Tucanae", "NGC 869": "Double Cluster (h Persei)",
-    "NGC 884": "Double Cluster (χ Persei)", "NGC 2244": "Rosette Cluster", "NGC 2264": "Christmas Tree Cluster",
+    "NGC 884": "Double Cluster (Chi Persei)", "NGC 2244": "Rosette Cluster", "NGC 2264": "Christmas Tree Cluster",
     "NGC 2362": "Tau Canis Majoris Cluster", "NGC 2516": "Southern Beehive", "NGC 3372": "Carina Nebula",
     "NGC 3532": "Wishing Well Cluster", "NGC 5139": "Omega Centauri", "NGC 6231": "Northern Jewel Box",
     "NGC 292": "Small Magellanic Cloud", "IC 2391": "Omicron Velorum Cluster", "NGC 2451": "NGC 2451",
@@ -117,7 +118,7 @@ def main():
         ra, dec = f["geometry"]["coordinates"]
         p = f["properties"]
         n = names.get(str(hip), {})
-        bayer = n.get("bayer") or n.get("flam") or ""
+        bayer = (n.get("bayer") or n.get("flam") or "").replace("undefined", "")   # (a few broken source entries)
         try:
             bv = float(p.get("bv") or 0.6)
         except ValueError:
@@ -132,6 +133,20 @@ def main():
             "bayer": bayer,
             "con": n.get("c", ""),
         })
+
+    # stars the constellation figures need that stars.6.json lacks (e.g. Mira, which is variable)
+    by_hip = {s["hip"]: s for s in stars}
+    for e in load("hipparcos-extra-stars.json")["stars"]:
+        if e["hip"] not in by_hip:
+            n = names.get(str(e["hip"]), {})
+            s = {"hip": e["hip"], "ra": round(ra_norm(e["ra"]), 4), "dec": round(e["dec"], 4), "mag": e["mag"],
+                 "bv": round(e["bv"], 2), "name": n.get("name", "") or ("Mira" if e["hip"] == 10826 else ""),
+                 "bayer": n.get("bayer") or n.get("flam") or ("ο" if e["hip"] == 10826 else ""), "con": n.get("c", "")}
+            stars.append(s)
+            by_hip[e["hip"]] = s
+
+    # constellation figures (CC BY-SA 4.0, see data/raw/LICENSE-constellation-figures.txt)
+    stel = load("constellation-figures.json")["constellations"]
 
     # spatial hash for matching line vertices to catalog stars
     grid = {}
@@ -156,7 +171,19 @@ def main():
         abbr = f["id"]
         lines = []
         members = set()
-        for seg in lines_raw.get(abbr, {}).get("geometry", {}).get("coordinates", []):
+        if abbr in stel:
+            for seg in stel[abbr]:
+                pts = []
+                for hip in seg:
+                    s = by_hip.get(hip)
+                    if s is None:
+                        raise SystemExit(f"{abbr}: HIP {hip} is not in the star catalogue")
+                    members.add(hip)
+                    if not s["con"]:
+                        s["con"] = abbr
+                    pts.append([s["ra"], s["dec"], s["mag"]])
+                lines.append(pts)
+        for seg in ([] if abbr in stel else lines_raw.get(abbr, {}).get("geometry", {}).get("coordinates", [])):
             pts = []
             for ra, dec in seg:
                 ra = ra_norm(ra)

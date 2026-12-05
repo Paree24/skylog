@@ -2,6 +2,7 @@
 from functools import lru_cache
 
 from .astro import catalog
+from .names import greek_words
 
 N_STARS = 100
 DSO_MAG_LIMIT = 5.0
@@ -22,7 +23,7 @@ def checklist():
 
     stars = sorted(cat["stars"], key=lambda s: s["mag"])[:N_STARS]
     for s in stars:
-        desig = f"{s['bayer']} {s['con']}".strip() if s["bayer"] else ""
+        desig = greek_words(f"{s['bayer']} {s['con']}".strip()) if s["bayer"] else ""
         items.append({"kind": "star", "ref": s["hip"], "name": s["name"] or desig or f"HIP {s['hip']}",
                       "mag": s["mag"], "group": "Stars", "con": cons.get(s["con"], s["con"]),
                       "detail": desig if s["name"] else "Star", "ra": s["ra"], "dec": s["dec"]})

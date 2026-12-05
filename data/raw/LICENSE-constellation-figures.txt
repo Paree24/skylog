@@ -1,0 +1,8 @@
+data/raw/constellation-figures.json contains constellation figures (star-to-star lines) taken from
+the "modern" sky culture of Stellarium (https://stellarium.org), by Stellarium's team.
+
+Licensed under the Creative Commons Attribution-ShareAlike 4.0 International licence (CC BY-SA 4.0):
+https://creativecommons.org/licenses/by-sa/4.0/
+
+Changes: only the line lists were kept and converted to a compact JSON file. The constellation
+lines in data/catalog.json are derived from this file and are likewise available under CC BY-SA 4.0.

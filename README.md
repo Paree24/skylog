@@ -80,7 +80,7 @@ skylogger/pdf.py        tiny vector PDF writer (embedded, subset TrueType fonts;
 data/fonts/             Lato TTF for the PDFs (SIL Open Font License, data/fonts/OFL.txt)
 static/                 UI (vanilla HTML/CSS/JS, no CDNs; Lato font bundled in static/fonts, OFL)
 data/catalog.json       5,044 stars (mag ≤ 6.5), 89 constellation figures, 132 deep-sky objects
-data/raw/               source data — d3-celestial (BSD-3, github.com/ofrohn/d3-celestial)
+data/raw/               source data — d3-celestial (BSD-3) + constellation figures (CC BY-SA 4.0)
 tools/build_catalog.py  regenerates data/catalog.json from data/raw/
 tests/                  python3 -m unittest discover tests
 ```
@@ -94,10 +94,15 @@ tests/                  python3 -m unittest discover tests
 
 ## License
 
-Skylog is released under the [BSD 3-Clause License](LICENSE). The bundled data and font keep their own licenses, listed below.
+Copyright (C) 2026 Paree24.
+
+Skylog is free software: you can redistribute it and/or modify it under the terms of the [GNU General Public License](LICENSE) as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the license for details.
+
+Versions up to and including v1.2.2 were released under the BSD 3-Clause License. The bundled data and font keep their own licenses, listed below.
 
 ## Credits
 
-* Star, constellation and deep-sky data: [d3-celestial](https://github.com/ofrohn/d3-celestial) by Olaf Frohn, BSD-3-Clause ([`data/raw/LICENSE-d3-celestial.txt`](data/raw/LICENSE-d3-celestial.txt)). It is derived from the Hipparcos catalogue, IAU constellation lines, and the Messier and NGC catalogues.
+* Star, constellation and deep-sky data: [d3-celestial](https://github.com/ofrohn/d3-celestial) by Olaf Frohn, BSD-3-Clause ([`data/raw/LICENSE-d3-celestial.txt`](data/raw/LICENSE-d3-celestial.txt)). It is derived from the Hipparcos catalogue and the Messier and NGC catalogues.
+* Constellation figures (the star-to-star lines): CC BY-SA 4.0, credited in [`data/raw/LICENSE-constellation-figures.txt`](data/raw/LICENSE-constellation-figures.txt). The lines in `data/catalog.json` are derived from them and are also CC BY-SA 4.0. Three stars those figures need (including Mira) come from the Hipparcos catalogue (ESA 1997).
 * Planet orbital elements: E. M. Standish, *Keplerian Elements for Approximate Positions of the Major Planets* (JPL).
 * Font: [Lato](https://www.latofonts.com/) by Łukasz Dziedzic, SIL Open Font License ([`static/fonts/OFL.txt`](static/fonts/OFL.txt)).
