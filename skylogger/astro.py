@@ -234,7 +234,23 @@ def twilight_phase(sun_alt):
     return "Astronomical night"
 
 
+# The Bortle limits above are *detection* limits: the faintest star an observer can just make out
+# with effort. What you actually notice and recognise when you look up is about a magnitude brighter
+# (checked against an observer's own counts: Bortle 7 -> ~3.8 by eye, ~8.4 in a 76 mm telescope).
+PRACTICAL_MARGIN = 0.8      # Bortle 7: detection limit 4.8 -> you notice ~4.0
+
+# Low in the sky things fade for two reasons: more air to look through (extinction), and - under
+# light pollution - a sky that glows brighter towards the horizon (the town's light dome).
+# Both grow with airmass, so they are folded into one coefficient (mag per extra airmass).
+HORIZON_GLOW = 0.05     # extra mag/airmass per Bortle class above 1
+
+
+def low_sky_coeff(bortle):
+    return 0.20 + 0.015 * (bortle - 1) + HORIZON_GLOW * (bortle - 1)
+
+
 def limiting_magnitude(bortle, sun_alt, moon_alt, moon_illum):
+    """Faintest star *detectable* at the zenith (textbook limit); see practical_limit for what you'll notice."""
     lim = BORTLE_NELM[bortle]
     lim = min(lim, _interp(sun_alt, TWILIGHT_LIMIT))
     if moon_alt > 0:
@@ -243,9 +259,14 @@ def limiting_magnitude(bortle, sun_alt, moon_alt, moon_illum):
     return round(lim, 2)
 
 
+def practical_limit(bortle, sun_alt, moon_alt, moon_illum):
+    """Faintest star you will actually notice at the zenith (detection limit minus PRACTICAL_MARGIN)."""
+    return round(limiting_magnitude(bortle, sun_alt, moon_alt, moon_illum) - PRACTICAL_MARGIN, 2)
+
+
 # ---------------------------------------------------------------- the sky
 
-def compute_sky(lat, lon, when: datetime, bortle: int):
+def compute_sky(lat, lon, when: datetime, bortle: int, binocular_mm=50.0, telescope_mm=200.0):
     bortle = max(1, min(9, int(bortle)))
     cat = catalog()
     jd = julian_date(when)
@@ -257,8 +278,9 @@ def compute_sky(lat, lon, when: datetime, bortle: int):
     moon_alt, moon_az = radec_to_altaz(mra, mdec, lat, lst)
     illum, elong, phase_name = moon_phase(jd)
 
-    lim = limiting_magnitude(bortle, sun_alt, moon_alt, illum)
-    k_ext = 0.20 + 0.015 * (bortle - 1)  # extinction coefficient (mag/airmass)
+    lim_detect = limiting_magnitude(bortle, sun_alt, moon_alt, illum)
+    lim = round(lim_detect - PRACTICAL_MARGIN, 2)   # what you'll notice: drives "visible"
+    k_ext = low_sky_coeff(bortle)  # extinction + horizon glow (mag/airmass)
 
     def eff_mag(mag, alt):
         return mag + k_ext * (airmass(alt) - 1.0)
@@ -288,20 +310,14 @@ def compute_sky(lat, lon, when: datetime, bortle: int):
             "elong": round(elong_sun, 1), "color": p["color"], "vis": vis,
         })
 
+    from .visibility import dso_how      # (late import: visibility builds on this module)
     dsos_out = []
     for d in cat.get("dsos", []):
         alt, az = radec_to_altaz(d["ra"], d["dec"], lat, lst)
         if alt < -1.0:
             continue
-        # diffuse light is harder to see than a star of equal magnitude
-        size_pen = max(0.0, math.log10(max(d["size"], 1) / 8.0))
-        m_eff = eff_mag(d["mag"], alt) + size_pen if alt > 0 else 99
-        if m_eff <= lim:
-            how = "naked-eye"
-        elif m_eff <= lim + 3.0:
-            how = "binoculars"
-        else:
-            how = "telescope"
+        # diffuse light is judged by its surface brightness against the sky glow, not like a star
+        how = dso_how(d, alt, bortle, lim_detect, binocular_mm, telescope_mm) if alt > 0 else "beyond"
         dsos_out.append({
             "id": d["id"], "name": d["name"], "desig": d["desig"], "kind": d["kind"], "group": d["group"],
             "con": d["con"], "mag": d["mag"], "size": d["size"], "size2": d["size2"],
@@ -345,7 +361,8 @@ def compute_sky(lat, lon, when: datetime, bortle: int):
         "input": {"lat": lat, "lon": lon, "utc": when.astimezone(timezone.utc).isoformat(),
                   "bortle": bortle, "bortle_label": BORTLE_LABEL[bortle]},
         "lst_hours": round(lst / 15.0, 4),
-        "limit_mag": lim,
+        "limit_mag": lim,                       # what you will notice
+        "detect_limit": lim_detect,             # the faintest possible, with effort
         "zenith_nelm": BORTLE_NELM[bortle],
         "sun": {"alt": round(sun_alt, 2), "az": round(sun_az, 2),
                 "phase": twilight_phase(sun_alt)},

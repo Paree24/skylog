@@ -173,7 +173,9 @@ class Handler(SimpleHTTPRequestHandler):
                 if when.tzinfo is None:
                     when = when.replace(tzinfo=timezone.utc)
                 return self._json(compute_sky(float(q["lat"]), float(q["lon"]), when,
-                                              int(q.get("bortle", 4))))
+                                              int(q.get("bortle", 4)),
+                                              max(10.0, min(200.0, float(q.get("bino") or 50))),
+                                              max(30.0, min(2000.0, float(q.get("scope") or 200)))))
             if url.path == "/api/ping":
                 if q.get("tab") and q["tab"] != "probe":   # probes from a 2nd launch don't count
                     presence.ping(q["tab"])

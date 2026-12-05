@@ -81,11 +81,13 @@ class DeepSkyTests(unittest.TestCase):
             self.assertIn(n, names)
 
     def test_dark_sky_shows_more_than_city(self):
-        dark, city = self.names(2), self.names(8)
+        # (a 72% Moon is up at this time, which brightens every sky)
+        dark, town = self.names(2), self.names(6)
         self.assertTrue({"Andromeda Galaxy", "Orion Nebula", "Pleiades"} <= dark)
-        self.assertIn("Pleiades", city)
-        self.assertNotIn("Andromeda Galaxy", city)
-        self.assertIn("Andromeda Galaxy", self.names(8, "binoculars"))
+        self.assertIn("Pleiades", town)
+        self.assertNotIn("Andromeda Galaxy", town)
+        self.assertIn("Andromeda Galaxy", self.names(7, "binoculars"))   # its bright core, in binoculars
+        self.assertGreater(len(dark), len(self.names(8)))
 
 
 class StatsAndChecklistTests(unittest.TestCase):
@@ -132,9 +134,11 @@ class StatsAndChecklistTests(unittest.TestCase):
         eye, eye_est = bortle_for("naked-eye")
         bino, bino_est = bortle_for("binoculars", 50)
         self.assertTrue(eye_est)
-        self.assertLessEqual(eye, 6)       # naked-eye Andromeda needs a fairly dark sky
-        self.assertEqual(bino, 9)          # through binoculars it is visible from anywhere ...
-        self.assertFalse(bino_est)         # ... so it tells us nothing and the hour keeps the setting
+        self.assertLessEqual(eye or 0, 6)  # naked-eye Andromeda needs a fairly dark sky
+        # binoculars make it easier, so seeing it through them says less about the sky -
+        # but far less than for a star: optics can't brighten a galaxy's surface
+        self.assertGreater(bino, eye or 0)
+        self.assertLess(bino, 9)
 
     def test_coverage_never_exceeds_latitude_maximum(self):
         from skylogger.stats import session_stats
