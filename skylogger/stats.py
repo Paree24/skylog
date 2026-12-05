@@ -16,6 +16,16 @@ from .astro import (BORTLE_LABEL, BORTLE_NELM, PRACTICAL_MARGIN, airmass, catalo
 SAMPLE_MINUTES = 15
 COVERAGE_POINTS = 2400
 BRIGHT_STAR_MAG = 2.0
+AVAIL_ALT = 20.0          # counted as "could have logged it" only when this high (above the horizon-glow band)
+AVAIL_PLANET_ALT = 10.0   # planets and the Moon are bright enough to catch lower
+AVAIL_SUN_ALT = -12.0     # "night": the Sun at least this far below the horizon
+AVAIL_STEP_MINUTES = 20
+
+
+def _sun_alt(t, lat, lon):
+    jd = julian_date(t)
+    _, ra, dec = sun_position(jd)
+    return radec_to_altaz(ra, dec, lat, lst_deg(jd, lon))[0]
 
 
 def k_ext(bortle):
@@ -197,24 +207,30 @@ def session_stats(sess):
     # stars with dec > -(90 - |lat|) (mirrored for the south) rise at some time: fraction (1 + cos lat) / 2
     max_possible = 50.0 * (1 + math.cos(math.radians(abs(lat))))
 
-    # ---- availability during the window (with the configured sky)
+    # ---- availability: what that night's sky offered (with the configured sky) - any time it was dark
+    # enough (Sun more than 12° down) on the night of this date, and only objects well placed (see below)
+    noon = night_to_utc(sess["date"], "12:00", tz)
+    avail_times = [t for t in (noon + timedelta(minutes=AVAIL_STEP_MINUTES * k)
+                               for k in range(24 * 60 // AVAIL_STEP_MINUTES + 1))
+                   if _sun_alt(t, lat, lon) < AVAIL_SUN_ALT]
     avail = {"planet": set(), "dso": set(), "constellation": set(), "star": set()}
     names = {}
-    for t in samples:
+    for t in avail_times:
         sky = compute_sky(lat, lon, t, set_bortle)
+        # and well placed: above the horizon-glow band (planets are bright enough to catch lower)
         for p in sky["planets"]:
-            if p["vis"]:
+            if p["vis"] and p["alt"] >= AVAIL_PLANET_ALT:
                 avail["planet"].add(p["id"]); names[("planet", p["id"])] = p["name"]
-        if sky["moon"]["alt"] > 0:
+        if sky["moon"]["alt"] >= AVAIL_PLANET_ALT:
             avail["planet"].add("moon"); names[("planet", "moon")] = "Moon"
         for d in sky["dsos"]:
-            if d["vis"]:
+            if d["vis"] and d["alt"] >= AVAIL_ALT:
                 avail["dso"].add(d["id"]); names[("dso", d["id"])] = d["name"]
         for c in sky["constellations"]:
-            if c["status"] in ("visible", "partial"):
+            if c["status"] == "visible" and c["alt"] >= AVAIL_ALT:   # the figure itself, not just two of its stars
                 avail["constellation"].add(c["id"]); names[("constellation", c["id"])] = c["name"]
         for s in sky["stars"]:
-            if s["vis"] and s["mag"] <= BRIGHT_STAR_MAG:
+            if s["vis"] and s["mag"] <= BRIGHT_STAR_MAG and s["alt"] >= AVAIL_ALT:
                 avail["star"].add(str(s["hip"])); names[("star", str(s["hip"]))] = s["name"] or f"HIP {s['hip']}"
 
     logged = {k: set() for k in avail}
