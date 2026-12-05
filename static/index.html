@@ -79,6 +79,15 @@
       </div>
       <input type="range" id="bortle" min="1" max="9" step="1" class="range bortle-range">
       <div class="bortle-label" id="bortleLabel"></div>
+      <label class="toggle-row accent" style="margin-top:12px">
+        <span><b>Use my own limit</b><small>The faintest star you notice overhead by eye</small></span>
+        <input type="checkbox" id="limOn"><i class="switch"></i>
+      </label>
+      <div class="lim-row" id="limRow" hidden>
+        <span class="muted small">mag</span>
+        <input type="number" id="limVal" min="1" max="8" step="0.1" title="Faintest star you notice overhead by eye">
+        <span class="muted small">Binoculars and telescope add their reach on top.</span>
+      </div>
     </section>
 
     <section class="card">

@@ -249,9 +249,12 @@ def low_sky_coeff(bortle):
     return 0.20 + 0.015 * (bortle - 1) + HORIZON_GLOW * (bortle - 1)
 
 
-def limiting_magnitude(bortle, sun_alt, moon_alt, moon_illum):
-    """Faintest star *detectable* at the zenith (textbook limit); see practical_limit for what you'll notice."""
-    lim = BORTLE_NELM[bortle]
+def limiting_magnitude(bortle, sun_alt, moon_alt, moon_illum, base=None):
+    """Faintest star *detectable* at the zenith (textbook limit); see practical_limit for what you'll notice.
+
+    `base` replaces the Bortle class's dark-night value (e.g. a limit the observer measured themselves).
+    """
+    lim = BORTLE_NELM[bortle] if base is None else base
     lim = min(lim, _interp(sun_alt, TWILIGHT_LIMIT))
     if moon_alt > 0:
         # a bright moon washes out the sky; stronger when it is high
@@ -266,8 +269,26 @@ def practical_limit(bortle, sun_alt, moon_alt, moon_illum):
 
 # ---------------------------------------------------------------- the sky
 
-def compute_sky(lat, lon, when: datetime, bortle: int, binocular_mm=50.0, telescope_mm=200.0):
+_REACHABLE = {"naked-eye": ("naked-eye",), "binoculars": ("naked-eye", "binoculars"),
+              "telescope": ("naked-eye", "binoculars", "telescope")}
+
+def optics_reach(optics, aperture=None):
+    """How much fainter (in mag) a star can be seen with this optics than by eye: light grasp vs a
+    7 mm pupil, 5·log10(D/7), minus ~0.6 mag of losses (10x50 binoculars ≈ +3.7, a 76 mm telescope ≈ +4.6)."""
+    if not optics or optics == "naked-eye":
+        return 0.0
+    d = float(aperture or (50.0 if optics == "binoculars" else 150.0))
+    return max(0.0, 5 * math.log10(max(d, 7.0) / 7.0) - 0.6)
+
+
+def compute_sky(lat, lon, when: datetime, bortle: int, binocular_mm=50.0, telescope_mm=200.0,
+                optics="naked-eye", eye_limit=None):
+    """The sky now. `optics` is what you're observing with: stars, planets and deep-sky objects are
+    "visible" if that optics shows them (constellations are always judged by eye). `eye_limit` sets the
+    naked-eye limit you notice overhead by hand instead of deriving it from the Bortle class."""
     bortle = max(1, min(9, int(bortle)))
+    optics = optics if optics in ("naked-eye", "binoculars", "telescope") else "naked-eye"
+    aperture = {"binoculars": binocular_mm, "telescope": telescope_mm}.get(optics)
     cat = catalog()
     jd = julian_date(when)
     lst = lst_deg(jd, lon)
@@ -278,21 +299,24 @@ def compute_sky(lat, lon, when: datetime, bortle: int, binocular_mm=50.0, telesc
     moon_alt, moon_az = radec_to_altaz(mra, mdec, lat, lst)
     illum, elong, phase_name = moon_phase(jd)
 
-    lim_detect = limiting_magnitude(bortle, sun_alt, moon_alt, illum)
-    lim = round(lim_detect - PRACTICAL_MARGIN, 2)   # what you'll notice: drives "visible"
+    base = None if eye_limit is None else float(eye_limit) + PRACTICAL_MARGIN
+    lim_detect = limiting_magnitude(bortle, sun_alt, moon_alt, illum, base)
+    lim = round(lim_detect - PRACTICAL_MARGIN, 2)   # what you'll notice by eye
+    lim_opt = round(lim + optics_reach(optics, aperture), 2)   # ... and with the optics you're using
     k_ext = low_sky_coeff(bortle)  # extinction + horizon glow (mag/airmass)
 
     def eff_mag(mag, alt):
         return mag + k_ext * (airmass(alt) - 1.0)
 
     stars_out = []
-    star_vis = {}
+    star_vis = {}       # by eye: constellations are recognised by eye
     for s in cat["stars"]:
         alt, az = radec_to_altaz(s["ra"], s["dec"], lat, lst)
         if alt < -1.0:
             continue
-        vis = alt > 0 and eff_mag(s["mag"], alt) <= lim
-        star_vis[s["hip"]] = vis
+        m_eff = eff_mag(s["mag"], alt)
+        star_vis[s["hip"]] = alt > 0 and m_eff <= lim
+        vis = alt > 0 and m_eff <= lim_opt
         stars_out.append({
             "hip": s["hip"], "alt": round(alt, 3), "az": round(az, 3),
             "mag": s["mag"], "bv": s["bv"], "name": s["name"],
@@ -303,7 +327,7 @@ def compute_sky(lat, lon, when: datetime, bortle: int, binocular_mm=50.0, telesc
     for p in planet_positions(jd):
         alt, az = radec_to_altaz(p["ra"], p["dec"], lat, lst)
         elong_sun = _sep(p["ra"], p["dec"], sra, sdec)
-        vis = alt > 0 and eff_mag(p["mag"], alt) <= lim
+        vis = alt > 0 and eff_mag(p["mag"], alt) <= lim_opt
         planets_out.append({
             "id": p["name"].lower(), "name": p["name"], "alt": round(alt, 3), "az": round(az, 3),
             "mag": round(p["mag"], 2), "dist_au": round(p["dist_au"], 3), "illum": round(p["illum"], 3),
@@ -321,7 +345,8 @@ def compute_sky(lat, lon, when: datetime, bortle: int, binocular_mm=50.0, telesc
         dsos_out.append({
             "id": d["id"], "name": d["name"], "desig": d["desig"], "kind": d["kind"], "group": d["group"],
             "con": d["con"], "mag": d["mag"], "size": d["size"], "size2": d["size2"],
-            "alt": round(alt, 3), "az": round(az, 3), "how": how, "vis": how == "naked-eye",
+            "alt": round(alt, 3), "az": round(az, 3), "how": how,
+            "vis": how in _REACHABLE[optics],          # visible with the optics you're using
         })
 
     cons_out = []
@@ -361,8 +386,11 @@ def compute_sky(lat, lon, when: datetime, bortle: int, binocular_mm=50.0, telesc
         "input": {"lat": lat, "lon": lon, "utc": when.astimezone(timezone.utc).isoformat(),
                   "bortle": bortle, "bortle_label": BORTLE_LABEL[bortle]},
         "lst_hours": round(lst / 15.0, 4),
-        "limit_mag": lim,                       # what you will notice
-        "detect_limit": lim_detect,             # the faintest possible, with effort
+        "limit_mag": lim,                       # what you will notice by eye
+        "detect_limit": lim_detect,             # the faintest possible by eye, with effort
+        "optics": optics, "aperture_mm": aperture,
+        "optics_limit": lim_opt,                # what you will notice with the optics in use
+        "eye_limit_set": eye_limit is not None,
         "zenith_nelm": BORTLE_NELM[bortle],
         "sun": {"alt": round(sun_alt, 2), "az": round(sun_az, 2),
                 "phase": twilight_phase(sun_alt)},
