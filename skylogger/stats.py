@@ -8,7 +8,8 @@ import json
 import math
 from datetime import datetime, timedelta, timezone
 
-from .astro import (BORTLE_LABEL, BORTLE_NELM, airmass, catalog, compute_sky, julian_date,
+from .visibility import dso_ok_by_bortle
+from .astro import (BORTLE_LABEL, BORTLE_NELM, airmass, catalog, compute_sky, julian_date, practical_limit,
                     limiting_magnitude, lst_deg, moon_phase, moon_position, planet_positions,
                     radec_to_altaz, sun_position)
 
@@ -118,16 +119,18 @@ def optics_gain(item):
     return max(0.0, 5 * math.log10(max(d, PUPIL_MM) / PUPIL_MM) - OPTICS_LOSS)
 
 
-def max_bortle_for(components, required, sun_alt, moon_alt, illum, gain=0.0):
+def max_bortle_for(components, required, sun_alt, moon_alt, illum, gain=0.0, practical=False):
     """Brightest sky (highest Bortle) under which the item could still be seen.
 
     `gain` is the extra reach of the optics used (0 for the naked eye).
+    `practical`: True when *predicting* what you'll notice (planning); False when reading a logged
+    sighting, which only proves the object was above the detection limit (you may have had to work for it).
     None  -> not visible even under Bortle 1 per the model (e.g. logged in daylight)
     9     -> visible under any sky (uninformative)
     """
     best = None
     for b in range(1, 10):
-        lim = limiting_magnitude(b, sun_alt, moon_alt, illum) + gain
+        lim = (practical_limit if practical else limiting_magnitude)(b, sun_alt, moon_alt, illum) + gain
         n_ok = sum(1 for mag, alt, pen in components
                    if alt > 0 and mag + k_ext(b) * (airmass(alt) - 1) + pen <= lim)
         if n_ok >= required:
@@ -252,7 +255,14 @@ def session_stats(sess):
         comps, required, ra, dec = comp
         positions.append({"kind": it["kind"], "name": it.get("name"), "ra": round(ra, 2), "dec": round(dec, 2)})
         gain = optics_gain(it)
-        if required == 0:
+        # deep-sky objects: judged by surface brightness against the sky glow (see visibility.py), not like stars
+        dso = lk.dsos.get(it.get("ref")) if it["kind"] == "dso" else None
+        dso_ok = (dso_ok_by_bortle(dso, comps[0][1], sun_alt, moon_alt, illum,
+                                   it.get("optics") or "naked-eye", it.get("aperture_mm"),
+                                   practical=False) if dso else None)   # a sighting: detection, not "noticed"
+        if dso_ok is not None:
+            bmax = max((b for b, v in enumerate(dso_ok, 1) if v), default=None)
+        elif required == 0:
             bmax = 9
         else:
             bmax = max_bortle_for(comps, required, sun_alt, moon_alt, illum, gain)
@@ -265,10 +275,11 @@ def session_stats(sess):
                    (-12.7 if it.get("ref") == "moon" else None))
         alt_obj = max((a for _, a, _ in comps), default=None)
         # per-Bortle thresholds at that moment *with the optics used*, and whether this object passes each one
-        limits = [round(limiting_magnitude(b, sun_alt, moon_alt, illum) + gain, 2) for b in range(1, 10)]
-        ok = [required == 0 or sum(1 for m, a, p in comps
-                                   if a > 0 and m + k_ext(b) * (airmass(a) - 1) + p <= limits[b - 1]) >= required
-              for b in range(1, 10)]
+        limits = [round(limiting_magnitude(b, sun_alt, moon_alt, illum) + gain, 2) for b in range(1, 10)]   # sightings: detection limit
+        ok = dso_ok if dso_ok is not None else [
+            required == 0 or sum(1 for m, a, p in comps
+                                 if a > 0 and m + k_ext(b) * (airmass(a) - 1) + p <= limits[b - 1]) >= required
+            for b in range(1, 10)]
         evidence.append({
             "name": it.get("name"), "kind": it["kind"], "time": clock, "hour": hour,
             "max_bortle": bmax, "informative": bmax is not None and bmax < 9, "beyond_model": beyond,

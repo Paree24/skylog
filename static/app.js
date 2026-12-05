@@ -90,7 +90,8 @@ async function fetchSky() {
   if (!state.date || !isFinite(state.lat) || !isFinite(state.lon)) return;
   skyAbort?.abort(); skyAbort = new AbortController();
   $("#loading").classList.add("on");
-  const q = new URLSearchParams({ lat: state.lat, lon: state.lon, utc: utcFromInputs().toISOString(), bortle: state.bortle });
+  const q = new URLSearchParams({ lat: state.lat, lon: state.lon, utc: utcFromInputs().toISOString(), bortle: state.bortle,
+    bino: state.optics.binoculars || 50, scope: state.optics.telescope || 200 });
   try {
     const r = await fetch("/api/sky?" + q, { signal: skyAbort.signal });
     if (!r.ok) throw new Error((await r.json()).error);
@@ -120,7 +121,7 @@ function indexSky() {
   sky.dsoById = new Map(sky.dsos.map(d => [d.id, d]));
 }
 const DSO_COLORS = { cluster: "#9fd0ff", globular: "#ffd88a", galaxy: "#ffa8d2", nebula: "#7ee0c8", planetary: "#9ff0ff" };
-const HOW_LABEL = { "naked-eye": "Naked eye", binoculars: "Binoculars", telescope: "Telescope" };
+const HOW_LABEL = { "naked-eye": "Naked eye", binoculars: "Binoculars", telescope: "Telescope", beyond: "Too faint here" };
 async function loadHistory() {
   try { state.history = await (await fetch("/api/observations")).json(); } catch { state.history = []; }
 }
@@ -507,10 +508,10 @@ function draw() {
     for (const d of sky.dsos) {
       if (d.alt < 0) continue;
       const loggedD = logDsos.has(d.id), sel = state.selected?.kind === "dso" && state.selected.ref === d.id;
-      if (d.how === "telescope" && !loggedD && !sel && state.view.zoom < 3) continue;
+      if ((d.how === "telescope" || d.how === "beyond") && !loggedD && !sel && state.view.zoom < 3) continue;
       const [x, y] = proj(d.alt, d.az, g);
       if (x < -60 || y < -60 || x > W + 60 || y > H + 60) continue;
-      let a = L.dsos.op * (d.how === "naked-eye" ? 1 : d.how === "binoculars" ? 0.45 : 0.25);
+      let a = L.dsos.op * (d.how === "naked-eye" ? 1 : d.how === "binoculars" ? 0.45 : d.how === "telescope" ? 0.25 : 0.14);
       if (hl && !loggedD) a *= dimF;
       const col = loggedD || sel ? "#f5c86a" : DSO_COLORS[d.group] || "#9fd0ff";
       const rgb = [1, 3, 5].map(i => parseInt(col.slice(i, i + 2), 16)).join(",");
@@ -538,7 +539,7 @@ function draw() {
       // labels: brighter objects first; more appear as you zoom (placer drops any that would overlap)
       const named = d.name !== d.id;
       const magCut = 4.0 + Math.log2(state.view.zoom) * 1.5;
-      if (loggedD || sel || (d.how === "naked-eye" && d.mag <= magCut) || (d.how !== "telescope" && state.view.zoom > 2.5) || state.view.zoom > 4) {
+      if (loggedD || sel || (d.how === "naked-eye" && d.mag <= magCut) || ((d.how === "naked-eye" || d.how === "binoculars") && state.view.zoom > 2.5) || state.view.zoom > 4) {
         const big = r > 40;  // large on screen: label inside, near the top edge
         queueLabel({ text: named ? d.name : d.id, x, y: big ? y - r * 0.8 : y, r: big ? 0 : r, center: big, px: 10.5,
           font: `${loggedD || sel ? 700 : 400} 10.5px ${font}`, color: `rgba(${rgb},${Math.min(1, a * 1.1)})`,
@@ -754,7 +755,8 @@ function describe(hit) {
     return {
       title: d.name,
       meta: [`${d.kind} · ${d.desig}`, `mag ${d.mag.toFixed(1)} · ${size} across`,
-        `${HOW_LABEL[d.how]}${d.how === "naked-eye" ? " — visible tonight" : d.how === "binoculars" ? " needed here tonight" : " needed"}`,
+        d.how === "beyond" ? `Too faint for this sky, even in a ${state.optics.telescope || 200} mm telescope — try a darker site`
+          : `${HOW_LABEL[d.how]}${d.how === "naked-eye" ? " — visible tonight" : d.how === "binoculars" ? " needed here tonight" : " needed"}`,
         `Alt ${d.alt.toFixed(1)}° · Az ${d.az.toFixed(1)}° (${compass(d.az)})`, con ? `in ${con.name}` : ""].filter(Boolean),
       d, con,
     };
@@ -933,7 +935,7 @@ function renderVisible() {
     }
   }
   if (f !== "stars") {
-    let dsos = sky.dsos.filter(d => d.alt > 0 && (f === "good" ? d.vis : d.how !== "telescope"));
+    let dsos = sky.dsos.filter(d => d.alt > 0 && (f === "good" ? d.vis : d.how === "naked-eye" || d.how === "binoculars"));
     if (q) dsos = sky.dsos.filter(d => d.alt > 0 && (d.name.toLowerCase().includes(q) || d.desig.toLowerCase().replace(/\s/g, "").includes(q.replace(/\s/g, ""))));
     dsos.sort((a, b) => (a.how > b.how) - (a.how < b.how) || a.mag - b.mag);
     if (dsos.length) out.push(`<div class="group-h">Deep-sky · ${dsos.length}</div>`);
@@ -1751,6 +1753,7 @@ $("#opticsSeg").addEventListener("click", e => {
 $("#opticsAp").addEventListener("input", e => {
   const v = +e.target.value; if (!(v >= 5 && v <= 2000)) return;
   state.optics[state.optics.mode] = v; saveSettings();
+  requestSky(400);      // what binoculars / a telescope can show depends on the aperture
 });
 
 /* -------------------------------------------------------- UI: history */
@@ -1830,7 +1833,9 @@ function updateLabels() {
   $("#timeLabel").textContent = localClock(state.minutes);
   $("#bortleNum").textContent = state.bortle;
   $("#bortleLabel").textContent = BORTLE[state.bortle][0];
-  $("#bortleNelm").textContent = `zenith limit ≈ mag ${BORTLE[state.bortle][1]}`;
+  // what you'll notice is about a magnitude brighter than the faintest star detectable with effort
+  $("#bortleNelm").textContent = `you'll notice ≈ mag ${(BORTLE[state.bortle][1] - 0.8).toFixed(1)}`;
+  $("#bortleNelm").title = `Faintest star you'll easily notice overhead. With effort the limit is about mag ${BORTLE[state.bortle][1]}.`;
 }
 function onInputsChanged(delay) {
   updateLabels(); renderPlaces(); saveSettings();

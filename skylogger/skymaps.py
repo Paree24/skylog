@@ -11,12 +11,13 @@ import calendar
 import math
 from datetime import date, datetime, timedelta, timezone
 
-from .astro import (BORTLE_LABEL, BORTLE_NELM, D2R, _ecl_to_eq, airmass, catalog, julian_date,
+from .astro import (BORTLE_LABEL, BORTLE_NELM, D2R, PRACTICAL_MARGIN, _ecl_to_eq, airmass, catalog, julian_date,
                     limiting_magnitude, lst_deg, moon_phase, moon_position, planet_positions,
                     radec_to_altaz, sun_position)
 from .paths import FONTS
 from .pdf import Document
 from .stats import (DEFAULT_APERTURE, dso_size_penalty, k_ext, max_bortle_for, optics_gain)
+from .visibility import dso_max_bortle
 
 PAPER = {"a4": (841.89, 595.28), "letter": (792.0, 612.0)}      # landscape, points
 OPTICS = ("naked-eye", "binoculars", "telescope")
@@ -146,7 +147,7 @@ def month_plan(o, month, seen=frozenset()):
         s_alt = radec_to_altaz(sra, sdec, lat, lst)[0]
         hours.append({"hour": h, "utc": utc, "jd": jd, "lst": lst, "sun_alt": s_alt,
                       "date": (utc + timedelta(hours=tz)).date(),
-                      "limit": limiting_magnitude(b, s_alt, -90, 0),
+                      "limit": limiting_magnitude(b, s_alt, -90, 0) - PRACTICAL_MARGIN,
                       "planets": planet_positions(jd)})
 
     def altaz(ra, dec, hi):
@@ -173,7 +174,7 @@ def month_plan(o, month, seen=frozenset()):
         full = f"{x['id']} {x['name']}" if x["name"] and x["name"] != x["id"] else x["desig"].replace(" · ", " / ")
         cands.append({"key": f"dso:{x['id']}", "name": full, "short": x["id"], "eye_label": nm,
                       "type": TYPE_SHORT.get(x["type"], x["kind"]), "con": x["con"], "mag": x["mag"],
-                      "pen": dso_size_penalty(x["size"]), "size": x["size"],
+                      "pen": dso_size_penalty(x["size"]), "size": x["size"], "dso": x,
                       "pos": [altaz(x["ra"], x["dec"], k) for k in range(len(hours))], "min_alt": MIN_ALT})
 
     targets, stretch = [], []
@@ -184,7 +185,11 @@ def month_plan(o, month, seen=frozenset()):
             for k, ((alt, az), hh) in enumerate(zip(c["pos"], hours)):
                 if alt < c["min_alt"]:
                     continue
-                mb = max_bortle_for([(c["mag"], alt, c["pen"])], 1, hh["sun_alt"], -90, 0, g[opt])
+                if c.get("dso"):     # fuzzy objects: surface brightness against the sky glow
+                    mb = dso_max_bortle(c["dso"], alt, hh["sun_alt"], -90, 0, opt,
+                                        None if opt == "naked-eye" else o["aperture"][opt])
+                else:
+                    mb = max_bortle_for([(c["mag"], alt, c["pen"])], 1, hh["sun_alt"], -90, 0, g[opt], practical=True)
                 if mb is None:
                     continue
                 if best is None or (mb, alt) > (best[0], best[1]):
@@ -221,7 +226,7 @@ def month_plan(o, month, seen=frozenset()):
                     comps.append((s["mag"], altaz(s["ra"], s["dec"], k)[0], 0.0))
             if not comps:
                 continue
-            mb = max_bortle_for(comps, max(1, math.ceil(len(comps) / 2)), hh["sun_alt"], -90, 0, 0.0)
+            mb = max_bortle_for(comps, max(1, math.ceil(len(comps) / 2)), hh["sun_alt"], -90, 0, 0.0, practical=True)
             if mb and mb >= b and (best is None or calt > best[0]):
                 best = (calt, k)
         if best:
@@ -874,10 +879,11 @@ def cover_page(doc, plans, o, W, H, g):
         ("Light pollution", f"Everything assumes a Bortle {b} sky with no Moon. The coloured bar next to each object "
                             "shows how much light pollution it can handle. The more squares are coloured, the easier "
                             "it is. If the colour reaches the little arrow (your sky), you should be able to see it."),
-        ("Brightness (MAG)", f"Brightness is given as a magnitude: smaller numbers are brighter. From your sky, your eyes reach about {BORTLE_NELM[b]:.1f}; "
-                               f"the binoculars go about {g['binoculars']:.1f} further and the telescope about "
-                               f"{g['telescope']:.1f} further. Fuzzy objects like galaxies are harder than their number "
-                               "suggests, and that's already taken into account."),
+        ("Brightness (MAG)", f"Brightness is given as a magnitude: smaller numbers are brighter. From your sky you'll "
+                               f"easily notice stars down to about {BORTLE_NELM[b] - PRACTICAL_MARGIN:.1f} (the very faintest, "
+                               f"with effort, are about {BORTLE_NELM[b]:.1f}); the binoculars go about {g['binoculars']:.1f} "
+                               f"further and the telescope about {g['telescope']:.1f} further. Fuzzy objects like galaxies are "
+                               "harder than their number suggests, and that's already taken into account."),
     ]
     for h, body in paras:
         pg.text(x, y, h, font="bold", size=8.2, color=TEXT)
