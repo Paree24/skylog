@@ -32,6 +32,7 @@ const state = {
   highlightLogged: store.get("hlLogged", false),
   showLogged: store.get("showLogged", true),
   optics: { mode: "naked-eye", binoculars: 50, telescope: 200, ...store.get("optics", {}) },
+  eyeLimit: { on: false, value: 4.0, ...store.get("eyeLimit", {}) },   // your own naked-eye limit (overrides Bortle's)
   filter: "good", search: "",
   view: { zoom: 1, px: 0, py: 0 },
   sky: null,
@@ -91,7 +92,9 @@ async function fetchSky() {
   skyAbort?.abort(); skyAbort = new AbortController();
   $("#loading").classList.add("on");
   const q = new URLSearchParams({ lat: state.lat, lon: state.lon, utc: utcFromInputs().toISOString(), bortle: state.bortle,
-    bino: state.optics.binoculars || 50, scope: state.optics.telescope || 200 });
+    bino: state.optics.binoculars || 50, scope: state.optics.telescope || 200,
+    optics: state.optics.mode,                                   // "visible" = visible with what you're using
+    limit: state.eyeLimit.on ? state.eyeLimit.value : "" });     // your own naked-eye limit, if set
   try {
     const r = await fetch("/api/sky?" + q, { signal: skyAbort.signal });
     if (!r.ok) throw new Error((await r.json()).error);
@@ -121,6 +124,12 @@ function indexSky() {
   sky.dsoById = new Map(sky.dsos.map(d => [d.id, d]));
 }
 const DSO_COLORS = { cluster: "#9fd0ff", globular: "#ffd88a", galaxy: "#ffa8d2", nebula: "#7ee0c8", planetary: "#9ff0ff" };
+// "visible" follows the optics you're logging with
+function visWord(v) {
+  const o = state.sky?.optics || "naked-eye";
+  return v ? (o === "naked-eye" ? "naked-eye visible" : `visible in your ${o === "binoculars" ? "binoculars" : "telescope"}`)
+    : (o === "naked-eye" ? "too faint to notice by eye" : `too faint for your ${o === "binoculars" ? "binoculars" : "telescope"}`);
+}
 const HOW_LABEL = { "naked-eye": "Naked eye", binoculars: "Binoculars", telescope: "Telescope", beyond: "Too faint here" };
 async function loadHistory() {
   try { state.history = await (await fetch("/api/observations")).json(); } catch { state.history = []; }
@@ -765,7 +774,7 @@ function describe(hit) {
     const b = sky.bodyById.get(hit.ref), con = b.con && sky.conById.get(b.con);
     return {
       title: b.name,
-      meta: [b.isMoon ? `${b.phase} · ${Math.round(b.illum * 100)}% lit` : `Planet · mag ${b.mag.toFixed(1)} · ${b.vis ? "naked-eye visible" : "below limit"}`,
+      meta: [b.isMoon ? `${b.phase} · ${Math.round(b.illum * 100)}% lit` : `Planet · mag ${b.mag.toFixed(1)} · ${visWord(b.vis)}`,
         b.isMoon ? "" : `${b.dist_au.toFixed(2)} AU away · ${Math.round(b.illum * 100)}% lit · ${b.elong.toFixed(0)}° from Sun`,
         `Alt ${b.alt.toFixed(1)}° · Az ${b.az.toFixed(1)}° (${compass(b.az)})`, con ? `near ${con.name}` : ""].filter(Boolean),
       b, con,
@@ -775,7 +784,7 @@ function describe(hit) {
     const s = sky.starByHip.get(hit.ref), con = sky.conById.get(s.con);
     return {
       title: starLabel(s),
-      meta: [s.name && s.bayer ? `${s.bayer} ${s.con}` : "", `mag ${s.mag.toFixed(2)} · ${s.vis ? "naked-eye visible" : "below limit"}`,
+      meta: [s.name && s.bayer ? `${s.bayer} ${s.con}` : "", `mag ${s.mag.toFixed(2)} · ${visWord(s.vis)}`,
         `Alt ${s.alt.toFixed(1)}° · Az ${s.az.toFixed(1)}° (${compass(s.az)})`, con ? `in ${con.name}` : ""].filter(Boolean),
       s, con,
     };
@@ -906,7 +915,7 @@ function renderChips() {
   $("#chips").innerHTML = `
     <div class="chip"><i class="ind" style="background:${sunCol}"></i><b>${s.sun.phase}</b><span class="k">Sun ${s.sun.alt.toFixed(0)}°</span></div>
     <div class="chip">${moonGlyph(s.moon.elong)}<b>${s.moon.phase}</b><span class="k">${Math.round(s.moon.illum * 100)}% · ${s.moon.alt > 0 ? "up " + s.moon.alt.toFixed(0) + "°" : "set"}</span></div>
-    <div class="chip"><i class="ind" style="background:${limCol}"></i><span class="k">Limit</span><b>mag ${s.limit_mag.toFixed(1)}</b></div>
+    <div class="chip"><i class="ind" style="background:${limCol}"></i><span class="k">Limit</span><b>mag ${s.limit_mag.toFixed(1)}</b>${s.optics !== "naked-eye" ? `<span class="k">${s.optics === "binoculars" ? "binoculars" : "telescope"}</span><b>${s.optics_limit.toFixed(1)}</b>` : ""}</div>
     <div class="chip"><span class="k">Planets</span><b>${s.counts.planets_visible}</b><span class="k">Deep-sky</span><b>${s.counts.dsos_visible}</b><span class="k">Stars</span><b>${s.counts.stars_visible}</b><span class="k">Constellations</span><b>${s.counts.constellations_visible}</b><span class="k">+${s.counts.constellations_partial} partial</span></div>`;
   const u = new Date(s.input.utc);
   $("#skyInfo").innerHTML = `<b>${esc(state.place || "Custom site")}</b><br>${fmtLat(state.lat)} ${fmtLon(state.lon)}<br>${state.date} · ${localClock(state.minutes)} (UTC${state.tz >= 0 ? "+" : ""}${state.tz})<br>UTC ${pad(u.getUTCHours())}:${pad(u.getUTCMinutes())} · LST ${Math.floor(s.lst_hours)}h${pad(Math.floor((s.lst_hours % 1) * 60))}m`;
@@ -1748,6 +1757,7 @@ $("#opticsSeg").addEventListener("click", e => {
   const b = e.target.closest("button"); if (!b) return;
   state.optics.mode = b.dataset.o; renderOptics(); saveSettings();
   afterLogChange();   // ✓ marks depend on the optics
+  requestSky(0);      // ... and so does what counts as visible
   toast(`Logging with ${opticsLabel(state.optics.mode, state.optics.mode === "naked-eye" ? null : state.optics[state.optics.mode])}`);
 });
 $("#opticsAp").addEventListener("input", e => {
@@ -1834,8 +1844,11 @@ function updateLabels() {
   $("#bortleNum").textContent = state.bortle;
   $("#bortleLabel").textContent = BORTLE[state.bortle][0];
   // what you'll notice is about a magnitude brighter than the faintest star detectable with effort
-  $("#bortleNelm").textContent = `you'll notice ≈ mag ${(BORTLE[state.bortle][1] - 0.8).toFixed(1)}`;
+  $("#bortleNelm").textContent = state.eyeLimit.on ? `your limit: mag ${(+state.eyeLimit.value).toFixed(1)}`
+    : `you'll notice ≈ mag ${(BORTLE[state.bortle][1] - 0.8).toFixed(1)}`;
   $("#bortleNelm").title = `Faintest star you'll easily notice overhead. With effort the limit is about mag ${BORTLE[state.bortle][1]}.`;
+  $("#limOn").checked = state.eyeLimit.on; $("#limRow").hidden = !state.eyeLimit.on;
+  if (document.activeElement !== $("#limVal")) $("#limVal").value = (+state.eyeLimit.value).toFixed(1);
 }
 function onInputsChanged(delay) {
   updateLabels(); renderPlaces(); saveSettings();
@@ -1848,9 +1861,10 @@ function saveSettings() {
   const settings = {
     location: { place: state.place, lat: state.lat, lon: state.lon, tz: state.tz, bortle: state.bortle },
     layers: state.layers, highlightLogged: state.highlightLogged, showLogged: state.showLogged, optics: state.optics,
+    eyeLimit: state.eyeLimit,
   };
   store.set("inputs", settings.location); store.set("layers", state.layers); store.set("hlLogged", state.highlightLogged);
-  store.set("optics", state.optics);
+  store.set("optics", state.optics); store.set("eyeLimit", state.eyeLimit);
   clearTimeout(settingsT);
   settingsT = setTimeout(() => fetch("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(settings) }).catch(() => {}), 400);
 }
@@ -1862,6 +1876,7 @@ async function loadSettings() {
     if (typeof s.highlightLogged === "boolean") state.highlightLogged = s.highlightLogged;
     if (typeof s.showLogged === "boolean") state.showLogged = s.showLogged;
     if (s.optics && OPTICS[s.optics.mode]) Object.assign(state.optics, s.optics);
+    if (s.eyeLimit && typeof s.eyeLimit.on === "boolean") Object.assign(state.eyeLimit, s.eyeLimit);
   } catch { /* fall back to browser storage */ }
 }
 
@@ -2004,6 +2019,16 @@ $("#tz").addEventListener("change", e => {
 $("#date").addEventListener("change", e => { if (e.target.value) { state.date = e.target.value; onInputsChanged(); } });
 $("#minutes").addEventListener("input", e => { state.minutes = +e.target.value; updateLabels(); requestSky(0); });
 $("#bortle").addEventListener("input", e => { state.bortle = +e.target.value; onInputsChanged(0); });
+// your own naked-eye limit: overrides the one the Bortle class implies (Bortle still sets the sky glow)
+$("#limOn").addEventListener("change", e => {
+  state.eyeLimit.on = e.target.checked;
+  if (state.eyeLimit.on && !(+state.eyeLimit.value > 0)) state.eyeLimit.value = +(BORTLE[state.bortle][1] - 0.8).toFixed(1);
+  saveSettings(); updateLabels(); requestSky(0);
+});
+$("#limVal").addEventListener("input", e => {
+  const v = +e.target.value; if (!(v >= 1 && v <= 8)) return;
+  state.eyeLimit.value = v; saveSettings(); updateLabels(); requestSky(300);
+});
 $("#now").onclick = () => { nowToInputs(); syncInputs(); onInputsChanged(); };
 $("#hlLogged").addEventListener("change", e => {
   state.highlightLogged = e.target.checked;

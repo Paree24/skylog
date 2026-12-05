@@ -151,6 +151,10 @@ textarea { resize: vertical; min-height: 64px; }
 .bortle-head { display: flex; justify-content: space-between; align-items: baseline; }
 .bortle-num { font: 900 28px/1 var(--font); color: var(--accent); }
 .bortle-label { font-size: 12.5px; color: var(--text); opacity: .85; margin-top: 2px; }
+.lim-row { display: grid; grid-template-columns: auto 72px; align-items: center; gap: 4px 8px; margin-top: 8px; }
+.lim-row[hidden] { display: none; }
+.lim-row input { padding: 6px 8px; font-size: 13px; }
+.lim-row span:last-child { grid-column: 1 / -1; }
 
 /* ---------- layers ---------- */
 .layer { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 4px 10px; padding: 7px 0; border-bottom: 1px dashed var(--line); }

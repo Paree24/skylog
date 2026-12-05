@@ -66,6 +66,28 @@ class DeepSkyVisibilityTests(unittest.TestCase):
         seen = V.dso_max_bortle(CAT["M42"], 30, -30, 40, 0.7, practical=False) or 0
         self.assertGreater(seen, planned)
 
+    def test_visible_follows_the_optics_in_use(self):
+        from datetime import datetime, timezone
+        from skylogger.astro import compute_sky
+        when = datetime(2027, 1, 15, 21, 0, tzinfo=timezone.utc)
+        eye = compute_sky(10.0, 0.0, when, 7, 50, 76, "naked-eye")
+        bino = compute_sky(10.0, 0.0, when, 7, 50, 76, "binoculars")
+        scope = compute_sky(10.0, 0.0, when, 7, 50, 76, "telescope")
+        self.assertLess(eye["counts"]["stars_visible"], bino["counts"]["stars_visible"])
+        self.assertLessEqual(bino["counts"]["dsos_visible"], scope["counts"]["dsos_visible"])
+        self.assertAlmostEqual(bino["optics_limit"] - bino["limit_mag"], 3.67, places=1)
+        # constellations are recognised by eye, whatever you're holding
+        self.assertEqual(eye["counts"]["constellations_visible"], scope["counts"]["constellations_visible"])
+
+    def test_own_limit_overrides_bortle(self):
+        from datetime import datetime, timezone
+        from skylogger.astro import compute_sky
+        when = datetime(2027, 1, 15, 3, 0, tzinfo=timezone.utc)   # dark, no Moon at this site
+        own = compute_sky(10.0, 0.0, when, 7, eye_limit=4.6)
+        self.assertTrue(own["eye_limit_set"])
+        self.assertAlmostEqual(own["limit_mag"], 4.6, places=1)
+        self.assertGreater(own["counts"]["stars_visible"], compute_sky(10.0, 0.0, when, 7)["counts"]["stars_visible"])
+
     def test_every_catalog_object_gets_an_answer(self):
         for d in CAT.values():
             self.assertIn(V.dso_how(d, 45, 5), ("naked-eye", "binoculars", "telescope", "beyond"))
