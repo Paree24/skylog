@@ -94,11 +94,7 @@ tests/                  python3 -m unittest discover tests
 
 ## License
 
-Copyright (C) 2026 Paree24.
-
-Skylog is free software: you can redistribute it and/or modify it under the terms of the [GNU General Public License](LICENSE) as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the license for details.
-
-Versions up to and including v1.2.2 were released under the BSD 3-Clause License. The bundled data and font keep their own licenses, listed below.
+Skylog is released under the [BSD 3-Clause License](LICENSE). The bundled data and font keep their own licenses, listed below.
 
 ## Credits
 
