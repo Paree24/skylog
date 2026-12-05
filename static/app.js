@@ -70,7 +70,17 @@ function fmtLat(v) { return `${Math.abs(v).toFixed(2)}°${v >= 0 ? "N" : "S"}`; 
 function fmtLon(v) { return `${Math.abs(v).toFixed(2)}°${v >= 0 ? "E" : "W"}`; }
 function compass(az) { return ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"][Math.round(az / 22.5) % 16]; }
 function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
-function starLabel(s) { return s.name || (s.bayer ? `${s.bayer} ${s.con}` : `HIP ${s.hip}`); }
+// Greek letters spelled out: "γ Ari" -> "Gamma Arietis" (easier to read and to match with other apps)
+const GREEK = { "α": "Alpha", "β": "Beta", "γ": "Gamma", "δ": "Delta", "ε": "Epsilon", "ζ": "Zeta", "η": "Eta", "θ": "Theta",
+  "ϑ": "Theta", "ι": "Iota", "κ": "Kappa", "λ": "Lambda", "μ": "Mu", "ν": "Nu", "ξ": "Xi", "ο": "Omicron", "π": "Pi",
+  "ρ": "Rho", "σ": "Sigma", "ς": "Sigma", "τ": "Tau", "υ": "Upsilon", "φ": "Phi", "ϕ": "Phi", "χ": "Chi", "ψ": "Psi", "ω": "Omega" };
+const SUP = { "⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4", "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9" };
+function greekWords(text) {
+  if (!text) return text;
+  return String(text).replace(/([αβγδεζηθϑικλμνξοπρσςτυφϕχψω])([0-9⁰¹²³⁴⁵⁶⁷⁸⁹]*)(?:\s+([A-Z][A-Za-z]{2})\b)?/g, (_, g, n, con) =>
+    GREEK[g] + n.replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹]/g, c => SUP[c]) + (con ? " " + (state.sky?.conById?.get(con)?.gen || con) : ""));
+}
+function starLabel(s) { return s.name || (s.bayer ? greekWords(`${s.bayer} ${s.con}`) : `HIP ${s.hip}`); }
 function bvColor(bv) {
   const stops = [[-0.4, [155, 176, 255]], [0, [202, 215, 255]], [0.4, [248, 247, 255]], [0.6, [255, 244, 234]], [1.0, [255, 214, 165]], [1.5, [255, 178, 98]], [2.0, [255, 140, 60]]];
   bv = Math.max(-0.4, Math.min(2, bv));
@@ -305,7 +315,12 @@ function addItem(kind, ref) {
   }
   const { id, ...fields } = it;
   patchItem(it, fields, s, 0);   // save right away
-  toast(`Logged ${it.name}${it.optics !== "naked-eye" ? " · " + opticsLabel(it.optics, it.aperture_mm) : ""} ✦`,
+  // logged "by eye" but fainter than you'd notice here? Probably Logging with was left on Eye
+  const tooFaintForEye = it.optics === "naked-eye" && state.sky?.optics === "naked-eye" &&
+    (kind === "dso" ? obj.how !== "naked-eye" : kind !== "constellation" && !obj.vis);
+  if (tooFaintForEye) toast(`Logged ${it.name} by eye, but it's fainter than you'd usually notice here — binoculars or telescope?`,
+    { label: "Change", fn: () => showInLog(it.id) });
+  else toast(`Logged ${it.name}${it.optics !== "naked-eye" ? " · " + opticsLabel(it.optics, it.aperture_mm) : ""} ✦`,
     { label: "Edit", fn: () => showInLog(it.id) });
   afterLogChange();
 }
@@ -746,16 +761,24 @@ const tooltip = $("#tooltip"), popover = $("#popover");
 function hitTest(mx, my) {
   for (const h of hitBodies) if (Math.hypot(h.x - mx, h.y - my) <= h.r + 4) return { kind: "planet", ref: h.b.id };
   for (const l of hitLabels) if (mx >= l.x && mx <= l.x + l.w && my >= l.y && my <= l.y + l.h) return { kind: "constellation", ref: l.con.id };
-  let best = null, bd = 12;
+  // stars under the click, nearest first
+  const cands = [];
   for (const h of hitStars) {
+    if (!(h.s.vis || state.layers.faint.on)) continue;
     const d = Math.hypot(h.x - mx, h.y - my) - h.r * 0.5;
-    if (d < bd && (h.s.vis || state.layers.faint.on)) { bd = d; best = h; }
+    if (d < 12) cands.push({ h, d });
   }
+  cands.sort((a, b) => a.d - b.d);
+  let best = cands[0]?.h || null;
+  // overlapping stars (e.g. faint 35 Leo right beside Adhafera): a clearly brighter one next to the nearest
+  // wins, because that's almost always the star you meant; the others are offered in the popover
+  for (const c of cands) if (best && c.d < cands[0].d + 6 && c.h.s.mag < best.s.mag - 1) best = c.h;
+  const near = best ? cands.filter(c => c.h !== best && c.d < cands[0].d + 8).slice(0, 3).map(c => c.h.s.hip) : [];
   let bestD = null, bdd = Infinity;
   for (const h of hitDsos) { const dd = Math.hypot(h.x - mx, h.y - my); if (dd <= h.r + 3 && dd < bdd) { bdd = dd; bestD = h; } }
   const starDist = best ? Math.hypot(best.x - mx, best.y - my) : Infinity;
   if (bestD && (bdd <= starDist || starDist > 6)) return { kind: "dso", ref: bestD.d.id };
-  if (best) return { kind: "star", ref: best.s.hip };
+  if (best) return { kind: "star", ref: best.s.hip, near };
   return null;
 }
 function describe(hit) {
@@ -786,7 +809,7 @@ function describe(hit) {
     const s = sky.starByHip.get(hit.ref), con = sky.conById.get(s.con);
     return {
       title: starLabel(s),
-      meta: [s.name && s.bayer ? `${s.bayer} ${s.con}` : "", `mag ${s.mag.toFixed(2)} · ${visWord(s.vis)}`,
+      meta: [s.name && s.bayer ? greekWords(`${s.bayer} ${s.con}`) : "", `mag ${s.mag.toFixed(2)} · ${visWord(s.vis)}`,
         `Alt ${s.alt.toFixed(1)}° · Az ${s.az.toFixed(1)}° (${compass(s.az)})`, con ? `in ${con.name}` : ""].filter(Boolean),
       s, con,
     };
@@ -840,7 +863,11 @@ function openPopover(hit, at) {
       <input class="note" placeholder="Add a note" value="${esc(i.notes || "")}">
     </div>`;
   }).join("");
-  popover.innerHTML = `<button class="x" aria-label="Close">✕</button><h4>${esc(d.title)}</h4><div class="meta">${d.meta.map(esc).join("<br>")}</div><div class="acts">${acts.join("")}</div>`
+  // other stars right under the click (close pairs like Adhafera / 35 Leo): switch with one click
+  const alsoHere = hit.kind === "star" && hit.near?.length
+    ? `<div class="pop-near"><span class="muted small">Also here:</span>${hit.near.map(h => state.sky.starByHip.get(h)).filter(Boolean)
+        .map(s => `<button class="chip-btn" data-near="${s.hip}">${esc(starLabel(s))} <span class="muted">${s.mag.toFixed(1)}</span></button>`).join("")}</div>` : "";
+  popover.innerHTML = `<button class="x" aria-label="Close">✕</button><h4>${esc(d.title)}</h4><div class="meta">${d.meta.map(esc).join("<br>")}</div>${alsoHere}<div class="acts">${acts.join("")}</div>`
     + (editors ? `<div class="pop-entries">${editors}</div>` : "");
   const [x, y] = popover.at, wrap = $("#skyWrap").getBoundingClientRect();
   popover.classList.add("on");
@@ -872,6 +899,11 @@ popover.addEventListener("keydown", e => { if (e.key === "Enter" && e.target.cla
 popover.addEventListener("click", e => {
   if (e.target.closest(".x")) return closePopover();
   if (e.target.closest(".pe-log")) { const it = popEntry(e.target); if (it) showInLog(it.id); return; }
+  const nb = e.target.closest("[data-near]");
+  if (nb) {   // switch to the neighbouring star, keeping the others on offer
+    const cur = popover.cur, ref = +nb.dataset.near;
+    return openPopover({ kind: "star", ref, near: [cur.ref, ...(cur.near || []).filter(h => h !== ref)] });
+  }
   const b = e.target.closest("[data-log]"); if (!b) return;
   const [kind, ref] = b.dataset.log.split(":");
   toggleLog(kind, kind === "star" ? +ref : ref);
@@ -967,7 +999,7 @@ function renderVisible() {
   }
   if (f !== "good" || q) {
     let stars = sky.stars.filter(s => s.vis && (s.name || s.mag < 2.5));
-    if (q) stars = sky.stars.filter(s => s.alt > 0 && (s.name.toLowerCase().includes(q) || (s.bayer && `${s.bayer} ${s.con}`.toLowerCase().includes(q))));
+    if (q) stars = sky.stars.filter(s => s.alt > 0 && (s.name.toLowerCase().includes(q) || (s.bayer && (`${s.bayer} ${s.con}`.toLowerCase().includes(q) || greekWords(`${s.bayer} ${s.con}`).toLowerCase().includes(q)))));
     stars.sort((a, b) => a.mag - b.mag); stars = stars.slice(0, 120);
     out.push(`<div class="group-h">Stars · ${stars.length}</div>`);
     for (const s of stars) {
@@ -1281,8 +1313,12 @@ function renderStats(st, head = "") {
     const curNight = n.session_id === state.session?.id;
     const sum = n.overall.bortle && n.overall.bortle < n.set_bortle
       ? `<div class="lp-summary"><span>What you saw needs a darker sky than the <b>Bortle ${n.set_bortle}</b> set for this night — at least <b>Bortle ${n.overall.bortle}</b> at its best.</span>${curNight ? `<button class="btn ghost sm" id="applyBortle" data-b="${n.overall.bortle}">Use ${n.overall.bortle}</button>` : ""}</div>` : "";
+    // entries logged by eye that are much fainter than you'd notice under this sky: probably binoculars/telescope
+    const chkList = n.overall.check || [];
+    const chk = chkList.length ? `<div class="lp-check"><div><b>Check ${chkList.length === 1 ? "this entry" : "these entries"}</b> — logged by eye, but fainter than you'd usually notice under Bortle ${n.set_bortle}. ${chkList.length === 1 ? "Was it" : "Were they"} seen through binoculars or a telescope?${chkList.some(c => c.set_aside) ? " Left out of the sky estimate until you check." : ""}</div>
+      <div class="lp-check-list">${chkList.map(c => `<button class="btn ghost sm" data-fix="${esc(c.id)}" title="Open it in the Log to change 'Seen with'">${esc(c.name)} · mag ${c.mag != null ? c.mag.toFixed(1) : "?"} · ${esc(c.time)}</button>`).join("")}</div></div>` : "";
     return (many ? `<div class="lp-night"><b>${esc(n.date)}</b> · ${esc(n.place || "site")} · set Bortle ${n.set_bortle} · ${n.n_items} logged${n.overall.bortle ? ` · <span style="color:var(--accent)">Bortle ${n.overall.bortle} or darker</span>` : ""}</div>` : "")
-      + sum + `<div class="lp-table">${n.by_hour.map(h => hourRow(h, n.set_bortle)).join("")}</div>`;
+      + sum + chk + `<div class="lp-table">${n.by_hour.map(h => hourRow(h, n.set_bortle)).join("")}</div>`;
   }).join("");
   el.innerHTML = `${head}${cards}
     <div class="st-h">By category · naked-eye objects up during your ${many ? "observing hours" : "window"}</div>${cats}
@@ -1295,6 +1331,7 @@ function renderStats(st, head = "") {
     <div class="note-muted">Each logged object is checked at its logged time against every Bortle class, accounting for its altitude (haze), size (diffuse objects are harder), twilight and moonlight. The hour's value is the brightest sky that still lets you see its most demanding object — an upper bound: your sky was at least that dark. Constellations count as seen when about half of their pattern stars are visible. Objects seen through binoculars or a telescope are judged with the optics' extra reach (≈ 5·log₁₀(aperture ÷ 7 mm) − 0.6 mag), so they only count as evidence if even the optics needed a dark sky.${many ? " With several nights, objects are counted once however often you logged them, and sky coverage is everything that rose on any of the nights." : ""}</div>`;
   drawCoverage(st);
   $("#applyBortle")?.addEventListener("click", e => { state.bortle = +e.target.dataset.b; syncInputs(); onInputsChanged(0); toast(`Light pollution set to Bortle ${state.bortle}`); });
+  el.querySelectorAll("[data-fix]").forEach(btn => btn.addEventListener("click", () => showInLog(btn.dataset.fix)));
 }
 $("#statsBody").addEventListener("click", e => {
   if (e.target.id === "statsFilters") { $$(".tab").find(t => t.dataset.tab === "log").click(); $("#lfQ").focus(); }

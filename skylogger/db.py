@@ -14,6 +14,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .names import greek_words
+
 SESSION_FIELDS = ("date", "place", "lat", "lon", "tz", "bortle", "limit_mag",
                   "seeing", "transparency", "notes", "start", "end")
 ITEM_FIELDS = ("kind", "ref", "name", "time", "utc", "alt", "az", "mag", "con", "desig",
@@ -122,6 +124,7 @@ class Store:
         it.update(id=r["id"], session_id=r["session_id"], created=r["created"], updated=r["updated"])
         if it["kind"] == "star" and str(it["ref"]).isdigit():
             it["ref"] = int(it["ref"])
+        it["name"] = greek_words(it.get("name"))     # older entries were saved as "γ Ari": show "Gamma Arietis"
         if r["deleted_at"]:
             it["deleted_at"] = r["deleted_at"]
         return it

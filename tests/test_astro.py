@@ -77,7 +77,7 @@ class DeepSkyTests(unittest.TestCase):
         names = {d["name"] for d in catalog()["dsos"]}
         for n in ("Pleiades", "Hyades", "Orion Nebula", "Andromeda Galaxy", "Omega Centauri", "Carina Nebula",
                   "Large Magellanic Cloud", "Small Magellanic Cloud", "Beehive Cluster", "Coathanger",
-                  "Double Cluster (h Persei)", "Double Cluster (χ Persei)", "47 Tucanae", "Jewel Box"):
+                  "Double Cluster (h Persei)", "Double Cluster (Chi Persei)", "47 Tucanae", "Jewel Box"):
             self.assertIn(n, names)
 
     def test_dark_sky_shows_more_than_city(self):

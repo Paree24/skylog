@@ -1,0 +1,26 @@
+{
+ "source": "Hipparcos main catalogue (ESA 1997, VizieR I/239): stars the constellation figures use that are missing from stars.6.json",
+ "stars": [
+  {
+   "hip": 10826,
+   "ra": 34.83661103,
+   "dec": -2.97706055,
+   "mag": 6.47,
+   "bv": 0.966
+  },
+  {
+   "hip": 30665,
+   "ra": 96.66333841,
+   "dec": 13.10142119,
+   "mag": 6.6,
+   "bv": 0.556
+  },
+  {
+   "hip": 33165,
+   "ra": 103.55436047,
+   "dec": -23.92834798,
+   "mag": 6.65,
+   "bv": -0.056
+  }
+ ]
+}

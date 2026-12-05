@@ -9,7 +9,7 @@ import math
 from datetime import datetime, timedelta, timezone
 
 from .visibility import dso_ok_by_bortle
-from .astro import (BORTLE_LABEL, BORTLE_NELM, airmass, catalog, compute_sky, julian_date, practical_limit,
+from .astro import (BORTLE_LABEL, BORTLE_NELM, PRACTICAL_MARGIN, airmass, catalog, compute_sky, julian_date, practical_limit,
                     limiting_magnitude, lst_deg, moon_phase, moon_position, planet_positions,
                     radec_to_altaz, sun_position)
 
@@ -281,7 +281,7 @@ def session_stats(sess):
                                  if a > 0 and m + k_ext(b) * (airmass(a) - 1) + p <= limits[b - 1]) >= required
             for b in range(1, 10)]
         evidence.append({
-            "name": it.get("name"), "kind": it["kind"], "time": clock, "hour": hour,
+            "id": it.get("id"), "name": it.get("name"), "kind": it["kind"], "time": clock, "hour": hour,
             "max_bortle": bmax, "informative": bmax is not None and bmax < 9, "beyond_model": beyond,
             "needed_mag": faintest_needed(comps, required, bmax or 1),
             "mag": round(cat_mag, 2) if cat_mag is not None else None, "eff_mag": faintest_needed(comps, required, set_bortle),
@@ -322,11 +322,32 @@ def session_stats(sess):
         row["inconsistent"] = [e["name"] for e in impossible]  # e.g. below the horizon at the logged time
         by_hour.append(row)
 
+    # Entries worth a second look: logged by eye, but well over a magnitude fainter than you'd notice under
+    # the sky you set - usually a binocular/telescope sighting saved while "Logging with" was on Eye.
+    eye_limit = BORTLE_NELM[set_bortle] - PRACTICAL_MARGIN
+    check = [e for e in evidence if e["optics"] == "naked-eye" and e["kind"] in ("star", "planet")
+             and e["mag"] is not None and e["mag"] > eye_limit + 1.0]
+    check += [e for e in evidence if e["optics"] == "naked-eye" and e["kind"] == "dso"
+              and e["max_bortle"] is not None and e["max_bortle"] <= set_bortle - 3]
+    # One such entry shouldn't decide the whole night on its own: if it claims a sky 3+ classes darker
+    # than what the night's other sightings show, set it aside (and say so).
+    informative = [e for e in evidence if e["informative"]]
+    set_aside = []
+    if informative:
+        others = lambda e: sorted(x["max_bortle"] for x in informative if x is not e)
+        for e in check:
+            rest = others(e)
+            if e in informative and len(rest) >= 2 and e["max_bortle"] <= rest[len(rest) // 2] - 3:
+                set_aside.append(e)
+    est_items = [e for e in informative if e not in set_aside]
     est = [r["bortle"] for r in by_hour if r["estimated"]]
     overall = {
-        "bortle": min(est) if est else None,          # darkest the evidence proves at some point
+        # darkest the evidence proves at some point (ignoring entries set aside as likely mislabelled)
+        "bortle": min((e["max_bortle"] for e in est_items), default=None) if informative else None,
         "worst_hour_bortle": max(est) if est else None,
         "set_bortle": set_bortle,
+        "check": [{"id": e["id"], "name": e["name"], "mag": e["mag"], "time": e["time"], "max_bortle": e["max_bortle"],
+                   "set_aside": e in set_aside} for e in check],
     }
 
     return {
